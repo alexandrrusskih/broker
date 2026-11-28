@@ -28,8 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `broker box build --claude <v> --codex <v>` overrides these.
 # Pinned rather than floating: an image whose harness version changes between
 # builds is an image you cannot reproduce a bug in. Raise them deliberately.
-ARG CLAUDE_VERSION=2.1.311
-ARG CODEX_VERSION=0.166.0
+ARG CLAUDE_VERSION=2.1.332
+ARG CODEX_VERSION=0.172.0
 # bun is a project dependency, not a harness one: repositories pin it in
 # "packageManager", and without it `bun install` and every script that shells out
 # to it fails inside the box while working fine outside.
@@ -37,7 +37,7 @@ ARG BUN_VERSION=1.4.4
 # A fourth harness, kept at the same version as the machine outside. The broker
 # holds no credentials for this one and chooses no account for it — it is here
 # so that `opencode --box <name>` has something to run.
-ARG OPENCODE_VERSION=1.19.5
+ARG OPENCODE_VERSION=1.19.6
 RUN npm install -g --no-fund --no-audit \
       "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
       "@openai/codex@${CODEX_VERSION}" \
@@ -149,7 +149,7 @@ RUN npm install -g --no-fund --no-audit playwright@${PLAYWRIGHT_VERSION} \
 # The repository has no release tags, but every commit raises the version in
 # pyproject.toml, so the commit that first declared this version is the one the
 # machine reports. Installed outside $HOME for the same reason as the browsers.
-ARG MEDULLA_VERSION=4.98.1
+ARG MEDULLA_VERSION=4.98.7
 RUN set -eux; \
     git clone -q https://github.com/skopanev/medulla.git /tmp/medulla; \
     commit="$(git -C /tmp/medulla log --format=%H -G "^version = \"${MEDULLA_VERSION}\"\$" -- pyproject.toml | tail -1)"; \

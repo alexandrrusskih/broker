@@ -77,7 +77,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # so bridging it to the host would cost a round trip per command — it belongs in
 # the image.
 ARG RTK_VERSION=1.1.0
-ARG AGY_VERSION=1.5.1
+ARG AGY_VERSION=1.5.19
 ARG GH_VERSION=2.103.3
 ARG GLAB_VERSION=1.128.0
 ARG GITLEAKS_VERSION=8.30.1

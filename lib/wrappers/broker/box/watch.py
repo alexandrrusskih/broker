@@ -37,6 +37,7 @@ import time
 
 from ..out import warn
 from . import report, state
+from .paths import terminal
 
 
 POLL = 0.5
@@ -85,7 +86,7 @@ class Watcher:
 
     def __init__(self, box, provider, pinned):
         self.box, self.provider, self.pinned = box, provider, pinned
-        self.pane = os.environ.get("HERDR_PANE_ID")
+        self.pane = terminal()
         self.path = os.path.join(report.directory(box), report.NAME)
         self.sent = None
         self.pending = None

@@ -74,7 +74,7 @@ watcher = watch.Watcher("demo", claude, None)
 print("PANE", repr(watcher.pane))
 watcher.announce("0199aaaa-bbbb-cccc-dddd-eeeeffff0000")
 print("SAID", said)
-`, { HOME: dir, HERDR_PANE_ID: "" });  // this launch belongs to no pane
+`, { HOME: dir, HERDR_PANE_ID: "", HC_TERMINAL_ID: "" });  // this launch belongs to no pane
   assert.match(out, /PANE ''/);
   assert.match(out, /SAID \[\]/, "with no pane of our own there is nobody to report to");
 });

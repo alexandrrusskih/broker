@@ -67,6 +67,19 @@ def window_key():
     return "pgid-%d" % os.getpgrp()
 
 
+def terminal():
+    """The managed terminal this launch was typed in, or "" outside one.
+
+    A Herdr pane, or a herdr-core terminal — the Herdr Mac app runs its agents
+    there, and those set HC_TERMINAL_ID instead of a pane. Either one is what
+    agntbus wakes: the pane by name, the terminal by the process in front of it,
+    which is this launcher. So the box's chat has to reach box/state in both.
+    The window key is not this: herdr-core numbers terminals per server, so the
+    process group still tells its windows apart.
+    """
+    return os.environ.get("HERDR_PANE_ID") or os.environ.get("HC_TERMINAL_ID") or ""
+
+
 # Inside a container "localhost" is the container. This is the host.
 def _paths(profile, key):
     """Each path a box lists, as (what to mount, where it lands inside).

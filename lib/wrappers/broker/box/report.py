@@ -24,7 +24,7 @@ import shutil
 
 from .. import config
 from ..out import die, warn
-from .paths import _bind, window_key
+from .paths import _bind, terminal, window_key
 
 
 def root():
@@ -89,7 +89,7 @@ def flags(box):
         # to wake it and nothing happened. Outside a pane there is nothing to
         # wake, so it is only worth saying.
         said = "the '%s' box cannot make its report directory: %s" % (box, exc)
-        if os.environ.get("HERDR_PANE_ID"):
+        if terminal():
             die("%s — this pane could not wake it, so it is not started" % said)
         warn("%s — it will not wake by itself" % said)
         return []

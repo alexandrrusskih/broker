@@ -68,9 +68,17 @@ def resets_label(row):
 
 
 def status_of(row):
+    """The STATUS cell.
+
+    "ok" used to cover an account nobody could measure, which is the one state
+    an operator most needs to see: the picker ranks it last now, and a table
+    that still called it ok would contradict the pick.
+    """
     if row["error"]:
         return row["error"]
-    return "limit reached" if row["blocked"] else "ok"
+    if row["blocked"]:
+        return "limit reached"
+    return "ok" if accounts.measured(row) else "not measured"
 
 
 def render(cfg, provider, rows):

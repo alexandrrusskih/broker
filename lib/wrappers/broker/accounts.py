@@ -107,28 +107,59 @@ def probe_all(cfg, provider, names, fresh=False):
     return rows
 
 
-def headroom(row):
-    """Percent of the window still free.
+def measured(row):
+    """Whether this row says anything about the account's room.
 
-    Unknown is not empty. A provider may expose no usage numbers at all — claude
-    spends its quota through a token whose scope cannot read it — and treating
-    that as "nothing left" made the sticky default never hold: your own account
-    looked exhausted on every run, and work drifted onto someone else's.
+    There are three states, not two: a number, "the harness answered and named
+    no limit" (below_threshold), and nothing at all. The third one used to read
+    as 100% free, because headroom() and rank() both spelled it `used or 0` — so
+    an account whose probe came back blank outranked every account that HAD been
+    measured. A probe comes back blank when the machine is busy, which is
+    exactly when a wrong pick costs the most.
+
+    Measured on finik on 28 November: the fallback picked `ar` with "? used"
+    while that account sat at 100%, and the planner lost 83 attempts to a
+    seven-day limit that `otion`, measured at 75%, did not have.
+    """
+    return row["used"] is not None or bool(row.get("below_threshold"))
+
+
+def headroom(row):
+    """Percent of the window still free. Ask it only of a measured row.
+
+    An unmeasured row answers 100, which is the arithmetic of `used or 0` and
+    not a claim about the account. has_room() and rank() consult measured()
+    first, and so must anything that prints this number.
     """
     return 100 - (row["used"] or 0)
 
 
 def has_room(cfg, row):
-    return not row["error"] and not row["blocked"] and headroom(row) >= config.min_headroom(cfg)
+    """Whether work may go to this account.
+
+    Unknown is not room. A provider that stays quiet while an account is healthy
+    says so with below_threshold, which measured() accepts — so the sticky
+    default still holds on every run whose probe worked.
+    """
+    if row["error"] or row["blocked"]:
+        return False
+    if not measured(row):
+        return False
+    return headroom(row) >= config.min_headroom(cfg)
 
 
 def rank(row):
-    """Usable first, then the most headroom, then the soonest reset."""
-    used = row["used"] or 0
+    """Usable first, measured before unmeasured, then the most headroom, then
+    the soonest reset.
+
+    Measured beats unmeasured whatever the numbers say: an account with a real
+    75% is a safer place to send work than one that did not answer at all.
+    """
     return (
         1 if row["error"] else 0,
         1 if row["blocked"] else 0,
-        used,
+        0 if measured(row) else 1,
+        row["used"] or 0,
         row["resets_in"] if row["resets_in"] is not None else 0,
     )
 

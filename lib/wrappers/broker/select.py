@@ -58,12 +58,24 @@ def _cached_or_die(provider, account, exc):
 
 
 def _announce(row):
+    """The account the fallback picked, and whether its numbers are real.
+
+    "? used" was this line's way of saying "nobody could measure this account",
+    and it read like a cosmetic gap in a table. Say it in words: it is the
+    difference between a pick you can trust and a pick that is about to fail.
+    """
+    if not accounts.measured(row):
+        warn(
+            "%s (%s) — limits could not be measured, and no measured account "
+            "had room" % (row["account"], row["plan"])
+        )
+        return
     warn(
         "%s (%s) — %s used, resets in %s"
         % (
             row["account"],
             row["plan"],
-            "?" if row["used"] is None else "%d%%" % row["used"],
+            table.used_label(row),
             table.human(row["resets_in"]),
         )
     )
@@ -97,7 +109,10 @@ def resolve(cfg, provider, explicit, preferred=None):
             age = row.get("age") or 0
             seen = "" if age < 60 else "  (измерено %d мин назад)" % (age // 60)
             if row["used"] is None:
-                warn("%s (%s) — usable; this token cannot read usage%s" % (home, row["plan"], seen))
+                # Only a row that answered and named no limit reaches this
+                # branch now: an unmeasured account no longer counts as room.
+                warn("%s (%s) — under the warning line, no number reported%s"
+                     % (home, row["plan"], seen))
             else:
                 warn(
                     "%s (%s) — %d%% used, %d%% left, resets in %s%s"
@@ -106,7 +121,9 @@ def resolve(cfg, provider, explicit, preferred=None):
                 )
             return home, row["auth"]
         why = row["error"] or (
-            "rate-limited" if row["blocked"] else "%d%% left" % accounts.headroom(row)
+            "rate-limited" if row["blocked"]
+            else "limits could not be measured" if not accounts.measured(row)
+            else "%d%% left" % accounts.headroom(row)
         )
         warn("%s is out of room (%s) — looking elsewhere" % (home, why))
 

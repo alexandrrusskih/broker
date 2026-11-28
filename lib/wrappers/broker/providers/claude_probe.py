@@ -176,6 +176,10 @@ def _measure(account, auth, lock):
 
     binary = real_bin(claude)
     if not binary:
+        # Not "unmeasured": nothing can run at all, so every account carrying
+        # this answer is genuinely unusable and must say so rather than queue
+        # behind the ones that could be measured.
+        row["error"] = "cannot find the real %s to measure with" % claude.BIN
         return row
 
     env = dict(os.environ)
@@ -191,7 +195,14 @@ def _measure(account, auth, lock):
              "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources="],
             env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
         )
+    except subprocess.TimeoutExpired:
+        # A busy machine, not a broken one. The row stays unmeasured, so the
+        # picker ranks this account below every account it could measure and
+        # still uses it if nothing else answered. Marking it an error instead
+        # would stop every run on a host whose probes all time out at once.
+        return row
     except (OSError, subprocess.SubprocessError):
+        row["error"] = "could not run %s to measure it" % claude.BIN
         return row
     except KeyboardInterrupt:
         # Ctrl-C during a probe should end the probe, not be swallowed by it.

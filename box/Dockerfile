@@ -37,11 +37,19 @@ ARG BUN_VERSION=1.4.4
 # A fourth harness, kept at the same version as the machine outside. The broker
 # holds no credentials for this one and chooses no account for it — it is here
 # so that `opencode --box <name>` has something to run.
-ARG OPENCODE_VERSION=1.19.6
+#
+# It comes from its release tarball, not from npm, and that is the whole reason
+# a box could not follow the machine past 1.19.6. The npm package opencode-ai
+# stopped at that version: measured against the registry, 12268 versions are
+# published, `latest` is 1.19.6, and not one of them starts with "2". OpenCode 2
+# ships as a platform binary, which is also what brew installs on the hosts. So
+# a sync that copied the host's number here used to break the build outright —
+# "No matching version found for opencode-ai@2.4.2" — and took the base image
+# with it. Installed below, beside the other release binaries.
+ARG OPENCODE_VERSION=2.4.2
 RUN npm install -g --no-fund --no-audit \
       "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
       "@openai/codex@${CODEX_VERSION}" \
-      "opencode-ai@${OPENCODE_VERSION}" \
       "bun@${BUN_VERSION}" \
  && npm cache clean --force
 
@@ -83,8 +91,8 @@ ARG GLAB_VERSION=1.128.0
 ARG GITLEAKS_VERSION=8.30.1
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
-    case "$arch" in arm64) agy_arch=arm64; gh_arch=arm64; glab_arch=arm64; leaks_arch=arm64 ;; \
-                    amd64) agy_arch=x64;   gh_arch=amd64; glab_arch=amd64; leaks_arch=x64 ;; \
+    case "$arch" in arm64) agy_arch=arm64; gh_arch=arm64; glab_arch=arm64; leaks_arch=arm64; oc_arch=arm64 ;; \
+                    amd64) agy_arch=x64;   gh_arch=amd64; glab_arch=amd64; leaks_arch=x64;   oc_arch=x64   ;; \
                     *) echo "unsupported architecture: $arch" >&2; exit 1 ;; esac; \
     case "$arch" in arm64) rtk_target=aarch64-unknown-linux-gnu ;; \
                     amd64) rtk_target=x86_64-unknown-linux-musl ;; esac; \
@@ -98,6 +106,11 @@ RUN set -eux; \
     tar -xzf /tmp/agy.tar.gz -C /tmp; \
     install -m 0755 /tmp/antigravity /usr/local/bin/agy; \
     rm -f /tmp/antigravity; \
+    curl -fsSL -o /tmp/opencode.tar.gz \
+      "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-${oc_arch}.tar.gz"; \
+    tar -xzf /tmp/opencode.tar.gz -C /tmp opencode; \
+    install -m 0755 /tmp/opencode /usr/local/bin/opencode; \
+    rm -f /tmp/opencode; \
     curl -fsSL -o /tmp/gh.tar.gz \
       "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz"; \
     tar -xzf /tmp/gh.tar.gz -C /tmp; \
@@ -110,10 +123,10 @@ RUN set -eux; \
       "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${leaks_arch}.tar.gz"; \
     tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks; \
     install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks; \
-    rm -rf /tmp/agy.tar.gz /tmp/gh.tar.gz /tmp/glab.tar.gz /tmp/gitleaks.tar.gz /tmp/gitleaks \
-           /tmp/gh_* /tmp/bin; \
-    agy --version; gh --version | head -1; glab --version | head -1; rtk --version; \
-    gitleaks version
+    rm -rf /tmp/agy.tar.gz /tmp/opencode.tar.gz /tmp/gh.tar.gz /tmp/glab.tar.gz \
+           /tmp/gitleaks.tar.gz /tmp/gitleaks /tmp/gh_* /tmp/bin; \
+    agy --version; opencode --version; gh --version | head -1; \
+    glab --version | head -1; rtk --version; gitleaks version
 
 # Browser tests need a browser, and the one this machine runs: the pin follows
 # the host like every other tool here, so a hand-written version can never ship

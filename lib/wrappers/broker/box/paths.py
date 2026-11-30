@@ -8,6 +8,7 @@ file a container needs to know who you are.
 import os
 import re
 import pwd
+import shutil
 import subprocess
 
 from .. import config
@@ -50,6 +51,33 @@ def expand(path):
         return os.path.join(home_dir(), path[2:])
     return os.path.expanduser(path)
 
+
+# Where a runtime or a tool lives when PATH does not say. The broker is not
+# always started from a login shell: the Herdr app runs a plain zsh with the
+# PATH launchd gives an app, /usr/bin:/bin:/usr/sbin:/sbin, and a box there said
+# "docker is not installed" while Docker Desktop's docker sat in /usr/local/bin.
+# Homebrew's directories, then the per-user installs of Docker Desktop, OrbStack
+# and Rancher Desktop.
+USUAL_BINS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
+              "~/.docker/bin", "~/.orbstack/bin", "~/.rd/bin")
+
+
+def which(name):
+    """Where `name` runs from: PATH first, then the usual places.
+
+    Found only in a usual place, its directory joins the end of PATH for
+    everything started from here: docker runs its credential helper by name,
+    and Docker Desktop puts that helper beside docker. At the end, so whatever
+    PATH already chose still wins.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    found = shutil.which(name, path=os.pathsep.join(expand(d) for d in USUAL_BINS))
+    if found:
+        os.environ["PATH"] = os.pathsep.join(
+            part for part in (os.environ.get("PATH"), os.path.dirname(found)) if part)
+    return found
 
 def window_key():
     """What tells one window from another, for paths that must not be shared.

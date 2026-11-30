@@ -3,7 +3,6 @@
 import errno
 import os
 import re
-import shutil
 import socket
 import sys
 
@@ -13,7 +12,7 @@ from ..out import die, warn
 from . import (browser, clones, environ, extras, harness, herdr, http_mcp, mcp, nested,
                report, shim)
 from .mcp import HOST_GATEWAY
-from .paths import _bind, _mount, _paths, expand, home_dir
+from .paths import USUAL_BINS, _bind, _mount, _paths, expand, home_dir, which
 
 
 def _must_exist(name, host):
@@ -138,9 +137,10 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
     each with the environment its own account was installed into.
     """
     runtime = profile.get("runtime") or "docker"
-    binary = shutil.which(runtime)
+    binary = which(runtime)
     if not binary:
-        die("%s is not installed — the '%s' box asks for it" % (runtime, name))
+        die("%s is not installed — the '%s' box asks for it (looked on PATH and in %s)"
+            % (runtime, name, ", ".join(USUAL_BINS)))
 
     home = home_dir()
     # A box with its own Dockerfile runs its own image, built from the base.

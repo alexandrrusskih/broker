@@ -22,7 +22,6 @@ fleet's tokens. A box listing `herdr: ["tab", "pane"]` gets those and nothing
 else; one that lists nothing gets no stand-in at all.
 """
 
-import os
 import subprocess
 import sys
 
@@ -75,9 +74,7 @@ def mount(provider, profile, name):
     is the default: reaching the terminal manager is a privilege, not a part
     of being a box.
     """
-    import shutil
-
-    from .paths import expand
+    from .paths import USUAL_BINS, which
 
     want = (profile or {}).get("herdr")
     if not want:
@@ -86,14 +83,12 @@ def mount(provider, profile, name):
 
     # Ask the system where herdr is, rather than writing a path down here. A
     # literal is wrong twice over: it is one machine's layout, and it goes
-    # stale the day the tool moves. PATH is extended with the usual place a
-    # user installs into, because the broker may be started by something with
-    # a bare PATH.
-    where = os.pathsep.join([os.environ.get("PATH", ""), expand("~/.local/bin"),
-                             "/opt/homebrew/bin", "/usr/local/bin"])
-    binary = shutil.which("herdr", path=where)
+    # stale the day the tool moves. The usual places come after PATH, because
+    # the broker may be started by something with a bare PATH.
+    binary = which("herdr")
     if not binary:
-        warn("this box asks for herdr, which is not on the path (%s)" % where)
+        warn("this box asks for herdr, which is neither on PATH nor in %s"
+             % ", ".join(USUAL_BINS))
         return []
 
     return bridge.mount(KIND, name, "broker.box.herdr", [binary] + groups,

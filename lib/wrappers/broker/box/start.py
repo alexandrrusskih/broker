@@ -18,7 +18,7 @@ from .sessions import (_exit_note, _pin_session, _session_from_argv,
 from .store import _remember, _resume_hint, _session_from_store
 from .terminal import (_guard_terminal, _restore_terminal, _terminal_state,
                        _through_terminal)
-from .paths import expand
+from .paths import expand, which
 
 
 def _daemon_is_up(binary):
@@ -118,7 +118,7 @@ def exec_box(provider, asked, argv, env, account=None):
     # one here may well be stopped and irrelevant.
     if not remote:
         runtime = profile.get("runtime") or "docker"
-        binary = shutil.which(runtime)
+        binary = which(runtime)
         if binary and not _daemon_is_up(binary):
             die("the %s daemon is not running — start it, then try again" % runtime)
     # The other harnesses the box carries, with their accounts picked here.

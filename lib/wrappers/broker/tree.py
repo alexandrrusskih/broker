@@ -1,4 +1,4 @@
-"""The three filesystem moves every profile layout is made of."""
+"""The filesystem moves every profile layout is made of."""
 
 import os
 
@@ -77,3 +77,29 @@ def _drop_dead_links(path, canonical, private):
             os.unlink(dst)
         except OSError as exc:
             warn("could not drop the dead link %s: %s" % (dst, exc))
+
+
+def _move_missing(source, target, keep=()):
+    """Move every entry of `source` that `target` lacks into `target`.
+
+    One level, not deeper: what both have stays where it is, for the caller to
+    decide. A sqlite database moves together with its -wal and -shm, and those
+    never move alone: beside another database of the same name they would be
+    read as its own. Links stay too, since they already point somewhere.
+    """
+    names = set(_entries(source))
+    for name in sorted(names):
+        if name in keep or name.endswith(("-wal", "-shm")):
+            continue
+        src, dst = os.path.join(source, name), os.path.join(target, name)
+        if os.path.islink(src) or any(
+                os.path.lexists(dst + side) for side in ("", "-wal", "-shm")):
+            continue
+        try:
+            os.makedirs(target, mode=0o700, exist_ok=True)
+            os.replace(src, dst)
+            for side in ("-wal", "-shm"):
+                if name + side in names:
+                    os.replace(src + side, dst + side)
+        except OSError as exc:
+            warn("could not share %s: %s" % (src, exc))

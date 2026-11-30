@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .out import warn
 from .profile import private_paths, shared_names, _private_tree
-from .tree import _drop_dead_links, _entries, _link
+from .tree import _drop_dead_links, _entries, _link, _move_missing
 
 
 def link_shared(provider, path):
@@ -84,10 +84,10 @@ def mirror(provider, path, isolate_mcp=None):
     exactly one file.
     """
     _mirror_level(provider.CANONICAL_HOME, path,
-                  _private_tree(private_paths(provider, isolate_mcp)))
+                  _private_tree(private_paths(provider, isolate_mcp)), home=True)
 
 
-def _mirror_level(canonical, path, tree):
+def _mirror_level(canonical, path, tree, home=False):
     """One directory of the mirror, then the private directories under it."""
     # A directory we are about to split may already be a link to the canonical
     # one — that is what it was before this run asked for the split. Dropping it
@@ -107,6 +107,15 @@ def _mirror_level(canonical, path, tree):
     except OSError as exc:
         warn("cannot create %s: %s" % (path, exc))
         return
+    # What the harness made in here itself, and the real home lacks, goes to
+    # the real home first. The links below only reach what is already there, so
+    # a profile laid out before agy ever ran kept its conversations to itself,
+    # and a box, which runs in the real home, started a second pile the profile
+    # never saw. On m5: 82 conversations outside a box, 416 inside, and neither
+    # side could open the other's. Not at the home's own level: that is the
+    # person's whole home, and what a program left there is not ours to move.
+    if not home:
+        _move_missing(path, canonical, keep=tree)
     for name in _entries(canonical):
         if name in tree:
             continue

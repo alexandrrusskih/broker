@@ -3,7 +3,7 @@
 import os
 import sys
 
-from . import accounts, api, credentials, layout, profile, table
+from . import accounts, api, credentials, layout, profile, table, tree
 from .out import die, warn
 
 
@@ -22,7 +22,18 @@ def adopt_shared(provider, home):
             continue
         keep = dst + ".pre-share"
         try:
-            os.replace(dst, keep)
+            if os.path.isdir(dst) and os.path.isdir(src):
+                # A directory of conversations, one file each, is not one copy
+                # against another: setting it aside whole hid every conversation
+                # the profile had. What the shared one lacks joins it, and only
+                # what both have is kept aside.
+                tree._move_missing(dst, src)
+                if os.listdir(dst):
+                    os.replace(dst, keep)
+                else:
+                    os.rmdir(dst)
+            else:
+                os.replace(dst, keep)
             # The old database's sidecars would sit next to a symlink now, where
             # sqlite never looks (it creates them beside the real file) — leave
             # them beside their own database instead of confusing the next reader.

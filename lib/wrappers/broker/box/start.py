@@ -36,6 +36,67 @@ def _daemon_is_up(binary):
     return probe.returncode == 0 and bool(probe.stdout.strip())
 
 
+DAEMON_POLL = 3
+DAEMON_WAIT = 180
+DAEMON_WAIT_ENV = "BROKER_DOCKER_WAIT"
+
+
+def _daemon_budget():
+    """How many seconds to wait for the daemon before giving up.
+
+    Docker Desktop answers about a minute after its own processes appear, and
+    that minute is exactly when a reboot restarts the panes. Measured on 30
+    November: the engine started at 12:21:32, the broker asked it at 12:22:04,
+    and every box in every pane died on that one line, 32 seconds too early.
+    """
+    raw = os.environ.get(DAEMON_WAIT_ENV)
+    if raw is None:
+        return DAEMON_WAIT
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        warn("%s is not a number (%r) - the box waits %d seconds instead"
+             % (DAEMON_WAIT_ENV, raw, DAEMON_WAIT))
+        return DAEMON_WAIT
+
+
+def _again(provider, asked, argv):
+    """The line that starts this box again, as the caller typed it.
+
+    The wait says it before the wait starts, because the pane scrolls: a
+    message that is only printed at the end is a message nobody reads.
+    """
+    parts = [getattr(provider, "BIN", "the harness")] + list(argv) + ["--box", asked]
+    return " ".join(shlex.quote(str(part)) for part in parts)
+
+
+def _wait_for_daemon(binary, runtime, again=None, budget=None):
+    """Whether the daemon answers, after a wait if it does not answer now.
+
+    It prints what to do at once and then waits quietly. A box started by hand
+    needs the message, and a box that a reboot started needs the wait. Set
+    BROKER_DOCKER_WAIT=0 to refuse to wait, or to a number of seconds.
+    """
+    if _daemon_is_up(binary):
+        return True
+    budget = _daemon_budget() if budget is None else budget
+    if budget <= 0:
+        return False
+    warn("the %s daemon does not answer - start Docker Desktop. "
+         "This box waits up to %d seconds for it." % (runtime, budget))
+    if again:
+        warn("if that wait runs out, start this box again with:\n  %s" % again)
+    deadline = time.monotonic() + budget
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(DAEMON_POLL, left))
+        if _daemon_is_up(binary):
+            warn("the %s daemon answers now - the box starts" % runtime)
+            return True
+
+
 def _over_ssh(cmd, machine, name):
     """The same container command, run on another machine instead of this one.
 
@@ -119,8 +180,10 @@ def exec_box(provider, asked, argv, env, account=None):
     if not remote:
         runtime = profile.get("runtime") or "docker"
         binary = which(runtime)
-        if binary and not _daemon_is_up(binary):
-            die("the %s daemon is not running — start it, then try again" % runtime)
+        again = _again(provider, asked, argv)
+        if binary and not _wait_for_daemon(binary, runtime, again):
+            die("the %s daemon did not answer — start Docker Desktop, then run:"
+                "\n  %s" % (runtime, again))
     # The other harnesses the box carries, with their accounts picked here.
     others = companions(provider, profile, env)
     pinned, argv = _pin_session(provider, argv)

@@ -152,10 +152,13 @@ with contextlib.redirect_stderr(said):
         code = exc.code
 print("exit", code)
 print(said.getvalue())
-`, { HOME: dir });
+`, { HOME: dir, BROKER_DOCKER_WAIT: "0" });
 
   assert.match(out, /exit 1/, "a box that cannot start is a failure, not a success");
-  assert.match(out, /false daemon is not running/, "it names the thing that is down");
+  // A daemon that is down is now waited for, so this test refuses the wait
+  // outright: with a budget it would hold the suite for the full ceiling, and
+  // what it checks here is the giving-up message, not the waiting.
+  assert.match(out, /false daemon did not answer/, "it names the thing that is down");
   assert.doesNotMatch(out, /Resume it in this box/,
     "nothing ran in there, so there is nothing to resume");
   assert.doesNotMatch(out, /Cannot connect|image cache/,

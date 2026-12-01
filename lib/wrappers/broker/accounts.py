@@ -27,6 +27,7 @@ def stub(account):
         # when no row carries them.
         "credits_balance": None,
         "credits_spendable": None,
+        "credits_resets_in": None,
         "resets_held": None,
         "resets_applicable": None,
     }
@@ -140,6 +141,11 @@ def has_room(cfg, row):
     Unknown is not room. A provider that stays quiet while an account is healthy
     says so with below_threshold, which measured() accepts — so the sticky
     default still holds on every run whose probe worked.
+
+    Credits are deliberately NOT room. If they were, the sticky default would
+    hold on an account that spends money while another account's plan room sat
+    unused. A spent account therefore always sends the pick looking elsewhere,
+    and comes back only through rank(), as the last usable choice.
     """
     if row["error"] or row["blocked"]:
         return False
@@ -154,12 +160,18 @@ def rank(row):
 
     Measured beats unmeasured whatever the numbers say: an account with a real
     75% is a safer place to send work than one that did not answer at all.
+
+    Credits rank AFTER the plan, never instead of it. An account serving on
+    credits reports 100% used, so every account with plan room already sorts in
+    front of it; the credits key only separates two accounts that are both spent,
+    one of which can still work. Plan room is free and credits are money.
     """
     return (
         1 if row["error"] else 0,
         1 if row["blocked"] else 0,
         0 if measured(row) else 1,
         row["used"] or 0,
+        0 if row.get("credits_spendable") else 1,
         row["resets_in"] if row["resets_in"] is not None else 0,
     )
 

@@ -47,6 +47,11 @@ def credits_label(row):
     bare run would pick — so the flag is `!`.
     """
     balance = row.get("credits_balance")
+    if balance is None:
+        # claude says WHETHER credits may be spent and never how many: the usage
+        # API that carries a balance needs user:profile, and a setup-token holds
+        # only user:inference. So the column answers the question the pick asks.
+        return "yes" if row.get("credits_spendable") else "—"
     if not balance:
         return "—"
     return "%d" % balance if row.get("credits_spendable") else "%d!" % balance
@@ -78,6 +83,9 @@ def status_of(row):
         return row["error"]
     if row["blocked"]:
         return "limit reached"
+    if row.get("credits_spendable") and (row.get("used") or 0) >= 100:
+        # Not "ok": the plan is spent and every request here now costs money.
+        return "on credits"
     return "ok" if accounts.measured(row) else "not measured"
 
 
@@ -88,7 +96,9 @@ def render(cfg, provider, rows):
     # Only providers that report them get the columns: a table of dashes says
     # "this account has none" where the truth is "this harness never says".
     extra = any(
-        row.get("credits_balance") is not None or row.get("resets_held") is not None
+        row.get("credits_balance") is not None
+        or row.get("credits_spendable") is not None
+        or row.get("resets_held") is not None
         for row in rows
     )
     head = ["", "ACCOUNT", "EMAIL", "PLAN", "USED", "WINDOW", "RESETS IN"]

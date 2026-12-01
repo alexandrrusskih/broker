@@ -135,3 +135,109 @@ print('ok')
 `;
   assert.equal(python(program), "ok");
 });
+
+test("a spent plan with credits left is the last choice, not a dead account", () => {
+  // Measured on sk, 1 December 2026: the seven_day window reported
+  // `status: rejected` at utilization 1 while `overageStatus: allowed` said the
+  // usage credits were still spendable, and the probe's own run came back
+  // `subtype: success`. Reading only `status` marked that account blocked, so
+  // the auto-pick treated a working account as dead.
+  const program = `
+import sys
+sys.path.insert(0, 'lib/wrappers')
+from broker import accounts, table
+from broker.providers import claude
+
+def row(name, **kw):
+    r = accounts.stub(name)
+    r.update(kw)
+    return r
+
+credits = row('sk', used=100, credits_spendable=True)
+subscribed = row('otion', used=40)
+dead = row('ar', used=100, blocked=True)
+
+# An account serving on credits is usable, and it is not room: the sticky
+# default must leave it rather than spend money while a plan sits unused.
+assert not credits['blocked']
+assert not accounts.has_room({}, credits)
+
+# Subscription first. Credits only when no plan room is left anywhere.
+rows = [credits, dead, subscribed]
+rows.sort(key=accounts.rank)
+assert [r['account'] for r in rows] == ['otion', 'sk', 'ar'], [r['account'] for r in rows]
+
+cfg = {'accounts': {'claude': 'sk'}}
+assert accounts.would_pick(cfg, claude, rows) == 'otion'
+
+# With every plan spent, the pick is the account that can still work.
+spent = [row('sk', used=100, credits_spendable=True), row('ar', used=100, blocked=True)]
+spent.sort(key=accounts.rank)
+assert accounts.would_pick(cfg, claude, spent) == 'sk', spent
+
+# Two spent accounts, neither blocked: credits break the tie.
+tie = [row('sk', used=100, credits_spendable=True), row('fsun', used=100)]
+tie.sort(key=accounts.rank)
+assert [r['account'] for r in tie] == ['sk', 'fsun'], [r['account'] for r in tie]
+
+# The table says what it costs, and reports the state it cannot count.
+assert table.status_of(credits) == 'on credits'
+assert table.credits_label(credits) == 'yes'
+assert table.credits_label(row('plain')) == '—'
+print('ok')
+`;
+  assert.equal(python(program), "ok");
+});
+
+test("the probe reads the credits purse the limit event carries", () => {
+  const program = `
+import json, subprocess, sys
+from unittest.mock import patch
+sys.path.insert(0, 'lib/wrappers')
+from broker import run
+from broker.providers import claude_probe
+
+auth = {'claudeAiOauth': {'accessToken': 'synthetic'}}
+
+def stream(overage_status):
+    event = {
+        'type': 'rate_limit_event',
+        'rate_limit_info': {
+            'status': 'rejected',
+            'rateLimitType': 'seven_day',
+            'resetsAt': 4102444800,
+            'overageStatus': overage_status,
+            'overageResetsAt': 4102444800,
+            'unifiedWindows': {
+                'seven_day': {'utilization': 1, 'status': 'rejected',
+                              'resetsAt': 4102444800},
+            },
+        },
+    }
+    result = {'type': 'result', 'subtype': 'success', 'is_error': False}
+    return '\\n'.join([json.dumps(event), json.dumps(result)])
+
+def measure(overage_status):
+    done = subprocess.CompletedProcess(
+        args=['claude'], returncode=0, stdout=stream(overage_status), stderr='')
+    with patch.object(run, 'real_bin', lambda provider: '/bin/echo'), \\
+         patch.object(subprocess, 'run', lambda *a, **k: done):
+        return claude_probe._measure('acct', auth, None)
+
+# Credits allowed: spent, measured, usable.
+allowed = measure('allowed')
+assert allowed['used'] == 100, allowed
+assert allowed['credits_spendable'] is True, allowed
+assert allowed['blocked'] is False, allowed
+assert allowed['window'] == 7 * 86400, allowed
+assert allowed['credits_resets_in'] is not None, allowed
+
+# Credits off or exhausted: the account really cannot take work.
+for state in ('rejected', 'disabled'):
+    stopped = measure(state)
+    assert stopped['credits_spendable'] is False, (state, stopped)
+    assert stopped['blocked'] is True, (state, stopped)
+print('ok')
+`;
+  assert.equal(python(program), "ok");
+});

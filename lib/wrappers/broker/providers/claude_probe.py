@@ -235,14 +235,29 @@ def _measure(account, auth, lock):
                     # window's length rather than its name.
                     row["window"] = WINDOW_SECONDS.get(name)
                     row["resets_in"] = _seconds_until(window.get("resetsAt"))
+            # Usage credits are a SECOND purse, and this event describes it
+            # apart from the plan: overageStatus is "allowed" while the account
+            # may still spend them. Measured on sk, 1 December: the seven_day
+            # window said rejected at utilization 1, overageStatus said allowed,
+            # and the probe's own run returned subtype success, exit 0. So a
+            # rejected window is not the same thing as an account that cannot
+            # work, and reading only `status` threw that difference away.
+            if info.get("overageStatus") is not None:
+                row["credits_spendable"] = info.get("overageStatus") == "allowed"
+                row["credits_resets_in"] = _seconds_until(info.get("overageResetsAt"))
             if info.get("status") == "rejected":
                 # A rejection carries no utilization — it is past that — but it
                 # does carry when the window reopens, which is the thing you
                 # actually want to know about an account you cannot use.
-                row["blocked"] = True
                 row["used"] = 100
                 row["window"] = WINDOW_SECONDS.get(info.get("rateLimitType"))
                 row["resets_in"] = _seconds_until(info.get("resetsAt"))
+                # "blocked" means work sent here fails. An account serving on
+                # credits does not fail, so it stays usable — and stays at 100%,
+                # which is exactly what ranks it below every account that still
+                # has plan room. Subscription first, credits only if there is no
+                # subscription left anywhere.
+                row["blocked"] = not row.get("credits_spendable")
         if event.get("type") == "result" and not event.get("is_error"):
             answered = True
         if event.get("type") == "result" and event.get("api_error_status") == 429:

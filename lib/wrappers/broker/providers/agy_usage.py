@@ -13,9 +13,10 @@ USAGE_URL = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels
 USAGE_AGENT = "antigravity/%s/%s" % (os.uname().sysname.lower(), os.uname().machine)
 
 # The models a run actually lands on. A rank driven by every model in the list
-# would let an exhausted image or tab-completion bucket veto an account whose
-# chat quota is untouched.
-RANKED_PREFIXES = ("gemini-3", "claude-")
+# would let an exhausted tab-completion bucket veto an account whose chat quota
+# is untouched. Every Gemini counts, not one generation: "gemini-3" alone missed
+# the Gemini 4 models agy runs by now.
+RANKED_PREFIXES = ("gemini-", "claude-")
 
 
 def _post(url, auth, body=b"{}"):
@@ -73,10 +74,16 @@ def read_usage(usage):
     tracked = []
     for name, model in models.items():
         info = (model or {}).get("quotaInfo") or {}
-        if "remainingFraction" not in info:
-            continue
         if not name.startswith(RANKED_PREFIXES):
             continue
+        # A spent bucket comes back with its reset time and no remainingFraction
+        # at all: the API drops a zero the way protobuf JSON drops every default.
+        # Skipping it showed an account whose Gemini week was gone as 0% used —
+        # mini-1, 3 December, every Gemini model answering only "resetTime".
+        if "remainingFraction" not in info:
+            if not info.get("resetTime"):
+                continue
+            info = dict(info, remainingFraction=0)
         fraction = info.get("remainingFraction")
         if not isinstance(fraction, (int, float)):
             continue

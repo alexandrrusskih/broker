@@ -258,8 +258,12 @@ def _account_credentials(provider, env, name, mounted):
         return args
     if not any(host.startswith(m + os.sep) for m in mounted):
         return args  # the home it lives in did not come into this box
+    # One copy per box AND account. With one per box, a box that last ran on
+    # main and next on second folded main's refreshed token into second's
+    # profile, since it was the newer one, and agy in the box signed in as main
+    # on main's spent quota. Measured on mini-1 on 3 December.
     copy = os.path.join(config.CONFIG_DIR, "box", "files", name.replace("/", "_"),
-                        "auth-" + os.path.basename(source))
+                        "auth-" + account + "-" + os.path.basename(source))
     try:
         os.makedirs(os.path.dirname(copy), mode=0o700, exist_ok=True)
         _carry_credentials_back(copy, source)

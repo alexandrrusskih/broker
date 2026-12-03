@@ -95,3 +95,39 @@ harness._carry_credentials_back("${copy}", "${source}")
 
   assert.equal(held.token.access_token, "older");
 });
+
+// One copy per box and account. With one per box, a box that last ran on main
+// and next on second folded main's newer token into second's profile, and agy
+// in the box ran as main on main's spent quota.
+test("a box's copy from one account is never carried into another's profile", async (t) => {
+  const home = await temp(t);
+  const profileToken = (account) =>
+    path.join(home, `.agy-${account}`, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const token = (who, expiry) => ({ auth_method: "consumer", id_token: `h.${who}.s`,
+    token: { access_token: who, refresh_token: who, token_type: "Bearer", expiry } });
+  for (const account of ["main", "second"]) {
+    await fs.mkdir(path.dirname(profileToken(account)), { recursive: true });
+    await fs.writeFile(profileToken(account), JSON.stringify(token(account, "2026-12-03T15:00:00Z")));
+  }
+  const start = (account) => JSON.parse(engine(`
+import json, os
+from broker.box import harness
+from broker.providers import agy
+args = harness._account_credentials(agy, {"BROKER_ACTIVE": "agy:${account}"}, "demo",
+                                    [os.path.expanduser("~")])
+print(json.dumps(args))
+`, { HOME: home }));
+  const copyOf = (args) => args.join(" ").match(/source=([^,]+)/)[1];
+
+  const mainCopy = copyOf(start("main"));
+  // The harness in the box refreshes main's token: its copy is now the newest.
+  await fs.writeFile(mainCopy, JSON.stringify({ ...token("main", "2026-12-03T16:30:00Z"),
+                                                id_token_email: "main@example.com" }));
+  const secondCopy = copyOf(start("second"));
+
+  const held = JSON.parse(await fs.readFile(profileToken("second"), "utf8"));
+  assert.equal(held.token.access_token, "second");
+  assert.equal(held.id_token_email, undefined);
+  assert.notEqual(secondCopy, mainCopy);
+  assert.equal(JSON.parse(await fs.readFile(secondCopy, "utf8")).token.access_token, "second");
+});

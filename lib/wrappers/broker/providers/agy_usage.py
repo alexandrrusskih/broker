@@ -1,5 +1,6 @@
 """What an account has left, as Antigravity itself reports it."""
 
+import base64
 import datetime
 import json
 import os
@@ -54,6 +55,18 @@ def _reset_seconds(when):
     return max(0, int((moment - now).total_seconds()))
 
 
+def email_of(auth):
+    """The Google account a token belongs to, from the id_token the broker
+    already carries for agy's own sake, or None. A display name, so the
+    signature is not checked."""
+    try:
+        claims = (auth or {}).get("id_token", "").split(".")[1]
+        claims += "=" * (-len(claims) % 4)
+        return json.loads(base64.urlsafe_b64decode(claims)).get("email")
+    except (IndexError, ValueError, AttributeError):
+        return None
+
+
 def read_usage(usage):
     """Normalise the provider's answer into the shape the engine ranks on.
 
@@ -63,7 +76,7 @@ def read_usage(usage):
     """
     models = (usage or {}).get("models") or {}
     row = {
-        "email": "?",  # this endpoint does not carry one, and asking costs a round-trip
+        "email": "?",  # this endpoint carries none; the probe reads it from the token (email_of)
         "plan": "antigravity",
         "blocked": False,
         "used": None,

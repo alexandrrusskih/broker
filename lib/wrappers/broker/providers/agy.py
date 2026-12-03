@@ -132,6 +132,7 @@ PASSTHROUGH = ("install", "update", "changelog", "help", "--help", "-h", "--vers
 usage_request = agy_usage.usage_request
 read_usage = agy_usage.read_usage
 check_eligibility = agy_usage.check_eligibility
+email_of = agy_usage.email_of
 
 
 def route_refresh(env, cfg, account, auth):

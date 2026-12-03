@@ -51,3 +51,15 @@ test("a model that says nothing about its quota is not measured", () => {
   assert.equal(row.used, null);
   assert.equal(row.blocked, false);
 });
+
+test("the email comes from the id_token the broker already holds", () => {
+  const claims = Buffer.from(JSON.stringify({ email: "someone@example.com", sub: "1" })).toString("base64url");
+  const out = JSON.parse(engine(`
+import json
+from broker.providers import agy, agy_usage
+print(json.dumps([agy.email_of({"id_token": "h.${claims}.s"}),
+                  agy_usage.email_of({}), agy_usage.email_of({"id_token": "not-a-jwt"}),
+                  agy_usage.email_of(None)]))
+`));
+  assert.deepEqual(out, ["someone@example.com", null, null, null]);
+});

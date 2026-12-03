@@ -85,6 +85,12 @@ def probe(cfg, provider, account, cheap_only=False, fresh=False):
 
     row.update(provider.read_usage(usage))
 
+    # A usage answer with no email leaves "?". A provider whose token names the
+    # account fills it in from there, which costs no round-trip.
+    email_of = getattr(provider, "email_of", None)
+    if email_of and row.get("email") in (None, "?"):
+        row["email"] = email_of(row["auth"]) or row["email"]
+
     # Quota is not the only way an account can be unusable: agy answers the quota
     # endpoint for accounts its product will refuse outright. A provider that can
     # tell says so here, so the picker never hands work to one of them.

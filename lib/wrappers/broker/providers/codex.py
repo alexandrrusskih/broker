@@ -121,6 +121,13 @@ REAL_BIN = REAL_BINS[0]  # kept for callers that want the canonical one
 # The npm package vendors the real executable per platform; the launcher above
 # only locates it and spawns it.
 VENDOR_GLOBS = (
+    # The user's own npm prefix comes first. A non-admin account (the agents
+    # user on a shared mini) installs codex there, and without this it ran the
+    # admin's /opt/homebrew copy instead: a codex only the admin can update.
+    os.path.expanduser(
+        "~/.npm-global/lib/node_modules/@openai/codex/"
+        "node_modules/@openai/codex-*/vendor/*/bin/codex"
+    ),
     # `codex update` on Apple Silicon installs the npm package here. Keep its
     # native executable ahead of an older standalone/current binary.
     "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-*/vendor/*/bin/codex",

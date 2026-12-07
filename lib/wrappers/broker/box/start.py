@@ -9,7 +9,7 @@ import time
 
 from .. import config
 from ..out import die, warn
-from . import boxes, report, state, watch
+from . import boxes, environ, report, state, watch
 from .companions import companions
 from .run import command
 from .sync import _sync_back
@@ -205,6 +205,15 @@ def exec_box(provider, asked, argv, env, account=None):
         warn("box '%s' runs on %s: its sessions and bridged MCP servers live there, not here"
              % (name, remote))
         cmd = _over_ssh(cmd, machine, remote)
+    # A secret goes in docker's own environment, never on its command line,
+    # which every account here reads through `ps` (see environ.by_name). Not
+    # for a remote box: ssh carries no environment across.
+    docker_env = None
+    if not remote:
+        image = cmd.index("broker-box-entry") - 1 if "broker-box-entry" in cmd else len(cmd)
+        cmd, secrets = environ.by_name(cmd, image)
+        if secrets:
+            docker_env = {**os.environ, **secrets}
     workdir = cmd[cmd.index("-w") + 1] if "-w" in cmd else os.getcwd()
     started = time.time()
 
@@ -227,9 +236,9 @@ def exec_box(provider, asked, argv, env, account=None):
         if sys.stdin.isatty() and sys.stdout.isatty():
             # Watched, so the id the harness names on its way out can be read
             # rather than guessed at afterwards.
-            status, printed = _through_terminal(cmd)
+            status, printed = _through_terminal(cmd, docker_env)
         else:
-            status = subprocess.run(cmd).returncode
+            status = subprocess.run(cmd, env=docker_env).returncode
     except KeyboardInterrupt:
         # Ctrl-C reaches this process as well as the container. The harness
         # inside still exits properly and its session file is complete, so the

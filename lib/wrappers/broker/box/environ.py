@@ -180,3 +180,45 @@ def own(profile):
     for key, value in sorted((profile.get("env") or {}).items()):
         args += ["-e", "%s=%s" % (key, value)]
     return args
+
+
+# A value in `-e NAME=VALUE` is on docker's command line, and every account on
+# the machine reads command lines through `ps`. That was the harness's own
+# token: on a mini shared with a non-admin agents account, the agents saw the
+# admin's CLAUDE_CODE_OAUTH_TOKEN in the process list of every running box. A
+# process's environment is not readable by other accounts, and docker takes
+# `-e NAME` with no value from its own environment, so a secret goes that way.
+#
+# Judged by name, because every source above adds its own variables and none
+# of them says which are secret. DOCKER_* and the like never move: in the
+# docker CLI's own environment they would change the CLI itself.
+SECRET_WORDS = ("TOKEN", "SECRET", "KEY", "PASSWORD")
+CLI_OWN = ("DOCKER_", "COMPOSE_", "BUILDKIT_")
+
+
+def _secret(name):
+    upper = name.upper()
+    return not upper.startswith(CLI_OWN) and any(word in upper for word in SECRET_WORDS)
+
+
+def by_name(cmd, end):
+    """(cmd, values): the command with every secret `-e NAME=VALUE` before
+    index `end` (the image: what follows is the harness's own command line)
+    turned into `-e NAME`, and the values for docker's environment.
+
+    Docker takes the last -e for a repeated name, and so does this: each name
+    keeps the value it was given last.
+    """
+    out, values = [], {}
+    i = 0
+    while i < len(cmd):
+        if i < end and cmd[i] == "-e" and i + 1 < end:
+            name, eq, value = cmd[i + 1].partition("=")
+            if eq and _secret(name):
+                values[name] = value
+                out += ["-e", name]
+                i += 2
+                continue
+        out.append(cmd[i])
+        i += 1
+    return out, values

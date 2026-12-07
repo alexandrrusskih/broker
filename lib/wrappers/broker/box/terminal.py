@@ -16,7 +16,7 @@ import termios
 import tty
 
 
-def _through_terminal(cmd):
+def _through_terminal(cmd, env=None):
     """Run the box with its terminal intact, and read what goes past.
 
     The harness names the session itself as it exits — that line is the one
@@ -73,7 +73,7 @@ def _through_terminal(cmd):
     except ValueError:
         interrupt = None
     child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
-                             close_fds=True)
+                             close_fds=True, env=env)
     os.close(slave)
     tail = b""
     try:

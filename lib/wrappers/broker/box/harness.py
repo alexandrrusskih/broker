@@ -38,6 +38,29 @@ def _trust(path, profile):
     targets = [target for _, target in _paths(profile, "rw")]
     if not targets:
         return
+    # ...and the directory the box STARTS in, when a granted root contains it.
+    #
+    # claude keys folder trust on the exact directory, the way codex does, and
+    # inherits nothing from a parent. So a box whose rw list is one wide tree
+    # had the tree trusted and the directory inside it not, and the question
+    # came up on the first screen — where it cannot even be answered usefully,
+    # because the file the answer goes to is a copy made for this box alone.
+    #
+    # Measured on finik, 8 December: rw holds ~/Projects/finik, the box starts
+    # in ~/Projects/finik/crew, and two roles in a row stopped on that screen.
+    # One of them exited there rather than wait.
+    #
+    # Only INSIDE a granted root. A cwd the owner never gave this box is still
+    # asked about, which is the whole point of the question.
+    # Compared as REAL paths on both sides. /var is a link to /private/var on
+    # this platform, so a raw string compare says a directory is outside the
+    # very tree that holds it, and the containment test silently never fires.
+    here = os.path.realpath(os.getcwd())
+    roots = [os.path.realpath(target) for target in targets]
+    if here not in roots and any(
+            here == root or here.startswith(root.rstrip(os.sep) + os.sep)
+            for root in roots):
+        targets.append(here)
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)

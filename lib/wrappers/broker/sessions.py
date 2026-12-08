@@ -30,6 +30,13 @@ MAX_ENTRIES = 5000
 _SESSION_OPTIONS = (
     "-r", "--resume", "-c", "--continue", "--session-id", "--fork-session",
     "--from-pr", "--cloud", "-p", "--print", "-h", "--help", "-v", "--version",
+    # `--desktop` starts no session here: it opens the desktop app, which holds
+    # its own login and its own sessions. Measured on claude 2.1.332: the run
+    # went out as `claude --session-id <uuid> --desktop`, an id for a session
+    # this process never owns. The app also asks to sign in with a Claude
+    # account, and a setup-token in the environment is not a sign-in — so the
+    # account comes from the app, never from the pick.
+    "--desktop",
 )
 
 

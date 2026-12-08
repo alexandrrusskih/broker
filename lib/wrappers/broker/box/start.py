@@ -40,6 +40,81 @@ DAEMON_POLL = 3
 DAEMON_WAIT = 180
 DAEMON_WAIT_ENV = "BROKER_DOCKER_WAIT"
 
+# A box needs room before it needs anything else. It clones databases, mounts
+# a report directory and writes a session, and every one of those is a write.
+#
+# Measured on finik, 8 December: the volume reached 100 per cent with 103 MB
+# free and 96 per cent of its inodes used. Nothing crashed and nothing said
+# so. sqlite could not make a write-ahead log, so bus mail was accepted and
+# never stored; Docker Desktop's VM died and never came back, while the app
+# itself stayed up and answered every call with an empty engine error. The
+# machine looked alive from the outside and could not do one useful thing.
+#
+# So this refuses early and names the number. Inodes get their own floor
+# because they ran out FIRST: 20950 transcript directories of scratch
+# sessions took the inodes long before they took the space.
+ROOM_FLOOR_GB = 5
+ROOM_FLOOR_ENV = "BROKER_DISK_FLOOR_GB"
+INODE_FLOOR = 200000
+
+
+def _room(path):
+    """(free GiB, free inodes) for the volume holding `path`, or (None, None)."""
+    import shutil
+
+    try:
+        free = shutil.disk_usage(path).free / float(1 << 30)
+    except OSError:
+        return None, None
+    try:
+        inodes = os.statvfs(path).f_favail
+    except (OSError, AttributeError, ValueError):
+        inodes = None
+    return free, inodes
+
+
+def _room_floor():
+    raw = os.environ.get(ROOM_FLOOR_ENV)
+    if raw is None:
+        return ROOM_FLOOR_GB
+    try:
+        return max(0, float(raw))
+    except ValueError:
+        warn("%s is not a number (%r) - the floor stays %g GB"
+             % (ROOM_FLOOR_ENV, raw, ROOM_FLOOR_GB))
+        return ROOM_FLOOR_GB
+
+
+def _check_room(name, again):
+    """Refuse the box while the volume it writes to is below the floor.
+
+    Set BROKER_DISK_FLOOR_GB=0 to start anyway. The message names what is
+    worth looking at first, because "no space left" on its own sends a person
+    to the wrong place: the pools that grow here are per-window database
+    copies and old transcripts, not anything a project put there.
+    """
+    floor = _room_floor()
+    free, inodes = _room(os.path.expanduser("~"))
+    if free is None:
+        return
+    short_space = floor > 0 and free < floor
+    short_inodes = inodes is not None and inodes < INODE_FLOOR
+    if not (short_space or short_inodes):
+        return
+    said = ["the '%s' box needs room to start and this volume has little left:" % name]
+    if short_space:
+        said.append("  %.1f GB free, under the %g GB floor" % (free, floor))
+    if short_inodes:
+        said.append("  %d inodes free, under the %d floor - files, not bytes, "
+                    "run out first here" % (inodes, INODE_FLOOR))
+    said.append("look at these two first, because both rebuild themselves:")
+    said.append("  ~/.cache/broker-box/codex-db   one database set per window")
+    said.append("  ~/.claude/projects             one directory per session")
+    said.append("then start the box again with:")
+    said.append("  %s" % again)
+    said.append("or set %s=0 to start anyway." % ROOM_FLOOR_ENV)
+    die("\n".join(said))
+
 
 def _daemon_budget():
     """How many seconds to wait for the daemon before giving up.
@@ -184,6 +259,10 @@ def exec_box(provider, asked, argv, env, account=None):
         if binary and not _wait_for_daemon(binary, runtime, again):
             die("the %s daemon did not answer — start Docker Desktop, then run:"
                 "\n  %s" % (runtime, again))
+        # After the daemon and before anything is built: the clone, the report
+        # directory and the session file are all writes, and a volume with
+        # nothing left fails each of them in a different place.
+        _check_room(name, again)
     # The other harnesses the box carries, with their accounts picked here.
     others = companions(provider, profile, env)
     pinned, argv = _pin_session(provider, argv)

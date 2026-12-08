@@ -129,6 +129,9 @@ def harness_env(env, canonical, home_env):
     _warn_if_other_volume(base, canonical)
     own = os.path.join(base, window_key())
     _sweep_dead_windows(base, own)
+    # After the dead and the idle, and before the seed: a clone made on a full
+    # volume is the copy that fills it.
+    _sweep_for_room(base, own)
     fresh = not os.path.isdir(own)
     try:
         os.makedirs(own, mode=0o700, exist_ok=True)
@@ -147,6 +150,109 @@ SWEEP_AFTER_S = 600
 # after that it is rebuilt, which costs a start and no data — the index is
 # derived from the rollouts, and those are shared.
 SWEEP_OLD_S = 5 * 24 * 3600
+
+# Free space under which a window's set is taken even though it is neither
+# dead nor idle. Age alone does not bound this pool, because a clone is free
+# only until something writes to it: every page a window writes stops being
+# shared and becomes a real block, so a long-lived window drifts towards a
+# full private copy of a database that is tens of gigabytes on its own.
+#
+# Measured on finik, 8 December: seven directories, not one of them older than
+# 26 hours, 17 to 27 GB each, 147 GB in all, and the volume at 100 per cent
+# with 103 MB left. Nothing was wrong with the sweep — those windows were
+# alive and recent, so it was right to keep them. The rule that was missing is
+# not about age at all. A machine with no room cannot run anything, and an
+# index is derived from the rollouts: taking one costs a slower start and no
+# data, which is always the cheaper loss.
+ROOM_FLOOR_GB = 25
+ROOM_FLOOR_ENV = "BROKER_CODEX_DB_FLOOR_GB"
+
+
+def _free_gb(path):
+    """Free space on the volume holding `path`, in GiB, or None."""
+    import shutil
+
+    try:
+        return shutil.disk_usage(path).free / float(1 << 30)
+    except OSError:
+        return None
+
+
+def _room_floor():
+    raw = os.environ.get(ROOM_FLOOR_ENV)
+    if raw is None:
+        return ROOM_FLOOR_GB
+    try:
+        return max(0, float(raw))
+    except ValueError:
+        from ..out import warn
+
+        warn("%s is not a number (%r) - the floor stays %d GB"
+             % (ROOM_FLOOR_ENV, raw, ROOM_FLOOR_GB))
+        return ROOM_FLOOR_GB
+
+
+def _sweep_for_room(base, own):
+    """Take other windows' databases while this volume is below the floor.
+
+    Oldest first, and never this window's own set nor a process group that
+    still exists. It says every removal out loud: a slower start is a thing
+    the person should be able to explain, and silence here would read as the
+    index having been lost.
+    """
+    import shutil
+    import time
+
+    floor = _room_floor()
+    if floor <= 0:
+        return
+    free = _free_gb(base)
+    if free is None or free >= floor:
+        return
+
+    from ..out import warn
+
+    def newest(path):
+        try:
+            return max([os.path.getmtime(path)] + [
+                os.path.getmtime(os.path.join(path, f)) for f in os.listdir(path)])
+        except OSError:
+            return None
+
+    candidates = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(base, name)
+        if path == own or not os.path.isdir(path):
+            continue
+        if name.startswith("pgid-"):
+            try:
+                os.killpg(int(name[len("pgid-"):]), 0)
+                continue  # someone is still in it
+            except (ValueError, ProcessLookupError):
+                pass
+            except OSError:
+                continue  # exists, but not ours to signal
+        when = newest(path)
+        if when is not None:
+            candidates.append((when, path))
+
+    candidates.sort()
+    warn("only %.1f GB left on the volume holding %s - this start takes the "
+         "databases of other windows, oldest first, to get back to %g GB"
+         % (free, base, floor))
+    for _when, path in candidates:
+        shutil.rmtree(path, ignore_errors=True)
+        warn("  took %s - that window rebuilds its index when it next starts"
+             % os.path.basename(path))
+        free = _free_gb(base)
+        if free is None or free >= floor:
+            return
+    warn("still only %.1f GB left after taking every other window's set - "
+         "nothing here can free more" % (free if free is not None else -1))
 
 
 def _sweep_dead_windows(base, own):

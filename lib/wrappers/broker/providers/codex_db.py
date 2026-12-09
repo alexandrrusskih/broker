@@ -132,6 +132,10 @@ def harness_env(env, canonical, home_env):
     # After the dead and the idle, and before the seed: a clone made on a full
     # volume is the copy that fills it.
     _sweep_for_room(base, own)
+    # And a ceiling on the pool itself. The floor above only acts once the
+    # volume is nearly gone, so the pool was free to grow to within 25 GB of
+    # full and sit there. This keeps it small while there is still room.
+    _sweep_to_cap(base, own)
     fresh = not os.path.isdir(own)
     try:
         os.makedirs(own, mode=0o700, exist_ok=True)
@@ -142,6 +146,142 @@ def harness_env(env, canonical, home_env):
     env[SQLITE_ENV] = own
     _share_threads(own, canonical)
     _repair_rollout_paths(own, canonical)
+
+
+
+# The most this pool may hold in all, across every window. A ceiling, not a
+# floor: ROOM_FLOOR_GB above waits for the volume to be nearly full, which is
+# far too late to be useful and leaves 150 GB parked in caches on a machine
+# that has work to do.
+#
+# Measured on finik, 9 December: seven sets, 167 GB. One set is 24 GB, and 22
+# of those are thread_history_1.sqlite — the same history, copied once per
+# window. So the size of this pool is set by how many windows run, not by what
+# any of them did. A cap is the only thing that bounds it.
+#
+# Set BROKER_CODEX_DB_MAX_GB=0 to turn the ceiling off.
+POOL_CAP_GB = 64
+POOL_CAP_ENV = "BROKER_CODEX_DB_MAX_GB"
+
+
+def _set_size(path):
+    """Logical bytes in this set, or None if it cannot be read.
+
+    Logical, not physical. A clone shares its blocks until something writes to
+    them, so the physical answer is both smaller and a moving target, while the
+    number that matters here is what this set will cost once its window has
+    written to it.
+    """
+    total = 0
+    try:
+        for entry in os.scandir(path):
+            try:
+                total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return total
+
+
+def _pool_cap():
+    raw = os.environ.get(POOL_CAP_ENV)
+    if raw is None:
+        return POOL_CAP_GB
+    try:
+        return max(0, float(raw))
+    except ValueError:
+        from ..out import warn
+
+        warn("%s is not a number (%r) - the cap stays %d GB"
+             % (POOL_CAP_ENV, raw, POOL_CAP_GB))
+        return POOL_CAP_GB
+
+
+def _sweep_to_cap(base, own):
+    """Hold the whole pool at or below the cap, oldest set first.
+
+    Never this window's own set, never a live process group, and never a set
+    something wrote to in the last SWEEP_AFTER_S seconds. That last rule is
+    what stops this from fighting the windows that are working: a set in use
+    is taken only by the floor sweep above, where the machine is about to stop
+    anyway.
+
+    So the cap can be unreachable - every set busy, all of them needed. Then it
+    says so once and starts the box. A warning a person can act on is worth
+    more than a sweep that takes the index out from under a running window.
+    """
+    import shutil
+    import time
+
+    cap = _pool_cap()
+    if cap <= 0:
+        return
+    limit = cap * (1 << 30)
+
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    now = time.time()
+
+    def touched_at(path):
+        """When anything in here was last written, or 0 if it cannot be read."""
+        try:
+            return max([os.path.getmtime(path)] + [
+                os.path.getmtime(os.path.join(path, f)) for f in os.listdir(path)])
+        except OSError:
+            return 0
+
+    def group_alive(name):
+        """Whether the process group this set is keyed by still exists."""
+        try:
+            group = int(name[len("pgid-"):])
+        except ValueError:
+            return True  # cannot tell, so leave it alone
+        try:
+            os.killpg(group, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # it exists and is not ours
+
+    sets = []
+    total = 0
+    for name in names:
+        path = os.path.join(base, name)
+        if not os.path.isdir(path):
+            continue
+        size = _set_size(path)
+        if size is None:
+            continue
+        total += size
+        sets.append((touched_at(path), path, size))
+    if total <= limit:
+        return
+
+    from ..out import warn
+
+    sets.sort()  # oldest touched first
+    for touched, path, size in sets:
+        if total <= limit:
+            return
+        if path == own:
+            continue
+        if now - touched < SWEEP_AFTER_S:
+            continue  # somebody is working in it
+        name = os.path.basename(path)
+        if name.startswith("pgid-") and group_alive(name):
+            continue
+        warn("codex databases: taking %s (%.1f GB) to hold the pool under %g GB"
+             % (name, size / float(1 << 30), cap))
+        shutil.rmtree(path, ignore_errors=True)
+        total -= size
+    if total > limit:
+        warn("codex databases: %.0f GB in use and the cap is %g GB - every other "
+             "set belongs to a live window. Fewer windows, or raise %s."
+             % (total / float(1 << 30), cap, POOL_CAP_ENV))
 
 
 SWEEP_AFTER_S = 600

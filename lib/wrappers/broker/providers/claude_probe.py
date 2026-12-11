@@ -37,13 +37,17 @@ def _seconds_until(when):
 # a tiny run of claude, and its answer is cached — a run costs a few tokens and a
 # couple of seconds, which is fine every few minutes and absurd every invocation.
 PROBE_TTL = 600
-# A measurement that came back empty is worth remembering only briefly. Writing
-# it for the full TTL is how a single failed probe made an account show dashes
-# for ten minutes while it was perfectly healthy — and four probes racing each
-# other over one ~/.claude is exactly when that happens.
-EMPTY_TTL = 60
+# An empty measurement is never written at all. Remembering one for even a
+# minute is how a single failed probe made an account show dashes while it was
+# perfectly healthy, and four probes racing each other over one ~/.claude is
+# exactly when a probe comes back empty. Nothing measured, nothing to remember.
 # A probe takes seconds; a lock older than this belongs to a run that died.
 LOCK_STALE = 90
+# How long to wait for the probe that holds the lock, before measuring anyway.
+# The waiter used to give up at once and report nothing, which is how a run
+# started while another was measuring said "this token cannot read usage".
+LOCK_WAIT = 20
+LOCK_POLL = 0.5
 # Probing claude means RUNNING claude, and parallel runs contend over the same
 # state directory. Two at a time measures four accounts quickly enough without
 # them tripping over each other.
@@ -77,11 +81,16 @@ def _probe_cache(account):
 
 
 # Cache disabled by request: every answer is measured when it is asked for.
-# The cost is real and deliberate — probing claude means starting claude, so a
-# bare `claude` now waits for that before it begins. In exchange no number is
-# ever older than the question, which is what the cache kept getting wrong:
-# empty measurements stuck around, and a stale figure looked fresh.
-CACHE_ENABLED = False
+# Measured on finik, 11 December: 585 claude sessions in one hour behind about
+# twenty real runs. Probing claude means STARTING claude, and with no cache every
+# invocation started one per account — nine accounts on that host, and no machine
+# default, so each run went through the fallback and measured all nine.
+#
+# The cache went off because of two faults, and both are answered now. An empty
+# measurement is no longer written, so one failed probe cannot make a healthy
+# account show dashes. A cached row carries `age`, and the run path says how old
+# the number is instead of presenting it as just measured.
+CACHE_ENABLED = True
 
 
 def _read_probe_cache(account):
@@ -94,8 +103,12 @@ def _read_probe_cache(account):
         return None
     row = dict(cached.get("row") or {})
     age = datetime.datetime.now().timestamp() - cached.get("at", 0)
-    ttl = PROBE_TTL if row.get("used") is not None else EMPTY_TTL
-    if age > ttl:
+    if age > PROBE_TTL:
+        return None
+    # An older broker wrote empty rows here. One of those would say an account
+    # cannot be measured for ten minutes, which is the fault the cache was
+    # turned off over.
+    if row.get("used") is None:
         return None
     # How old the answer is, so a caller can say so instead of presenting a
     # nine-minute-old number as if it were just measured.
@@ -105,6 +118,11 @@ def _read_probe_cache(account):
 
 def _write_probe_cache(account, row):
     if not CACHE_ENABLED:
+        return
+    # Nothing measured, nothing to remember. A probe comes back empty when the
+    # machine is busy or another probe held the state directory, and neither is
+    # a fact about the account.
+    if row.get("used") is None:
         return
     path = _probe_cache(account)
     try:
@@ -147,7 +165,19 @@ def probe_row(account, auth, cheap_only=False, fresh=False):
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
     except FileExistsError:
-        return None  # someone else is measuring right now
+        # Somebody else is measuring this account right now. Wait for their
+        # answer rather than report nothing: a blank row ranks the account below
+        # every account that answered, and the account is fine.
+        import time
+
+        for _ in range(int(LOCK_WAIT / LOCK_POLL)):
+            time.sleep(LOCK_POLL)
+            theirs = _read_probe_cache(account)
+            if theirs is not None:
+                return theirs
+            if not os.path.exists(lock):
+                break  # they finished without writing one: measure it ourselves
+        lock = None  # fall through and measure, holding no claim
     except OSError:
         lock = None
 

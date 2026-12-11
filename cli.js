@@ -98,6 +98,9 @@ async function main() {
     case "upgrade":
       await require("./lib/cmd/upgrade")(flags);
       break;
+    case "tidy":
+      require("./lib/cmd/tidy")(flags);
+      break;
     case "box":
       // `rest` as well: `box connect` takes repeatable flags and a `--` before
       // the server's own argv, and the shared parser keeps neither — it folds a

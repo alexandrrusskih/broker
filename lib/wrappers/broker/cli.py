@@ -6,6 +6,11 @@ engine with a different provider table:
   <cmd> [args...]              run the harness on the account picked for you
   <cmd> account | <cmd> list   show every account's remaining limit and exit
   <cmd> account <name> [args]  run on that account
+  <cmd> --expiring-first [args] run on the account whose window resets first,
+                               while it is under 98% used. What is left in a
+                               window is lost at the reset, so this finishes
+                               those off instead of spending an account that
+                               has days to run. It probes every account.
   <cmd> auth <name>            log a new account in and hand it to the broker
   <cmd> delete-auth <name>     forget an account in the broker (asks first)
   <cmd> refresh                create and link a profile for every seeded account
@@ -132,13 +137,29 @@ def main(provider_name, argv=None):
     # argument still wins, being the more explicit of the two.
     explicit = explicit or _account_from_env(provider)
 
+    # `--expiring-first` is ours, and the harness has never heard of it. Take it
+    # out of the line here, before the session id is read off it and long before
+    # it is handed over, or the run dies on an unknown flag.
+    #
+    # Only before a bare `--`: after that word the arguments belong to whatever
+    # the harness passes them on to, and a flag of the same name there is not
+    # ours to eat.
+    expiring = False
+    for index, word in enumerate(argv):
+        if word == "--":
+            break
+        if word == "--expiring-first":
+            expiring = True
+            argv = argv[:index] + argv[index + 1:]
+            break
+
     # A resumed session starts from the account it last ran on, not from the
     # default: restoring a terminal full of sessions must not move them all back
     # onto the account they had been moved off. A new interactive session gets
     # its id here so that later resume can find its account too.
     sid = sessions.session_id(provider, argv)
     preferred = None if explicit else sessions.recall(provider, sid)
-    account, auth = select.resolve(cfg, provider, explicit, preferred)
+    account, auth = select.resolve(cfg, provider, explicit, preferred, expiring)
     if not sid:
         sid, argv = sessions.assign(provider, argv)
     sessions.remember(provider, sid, account)

@@ -81,15 +81,75 @@ def _announce(row):
     )
 
 
-def resolve(cfg, provider, explicit, preferred=None):
+def _expiring(cfg, provider, preferred):
+    """(account, auth) for the window closest to its reset, or None.
+
+    What is left in a window disappears when the window resets. The ordinary
+    pick keeps the fullest account in front, so the account with days left gets
+    spent while the one refreshing tomorrow keeps its remainder to the end —
+    and then loses it. This asks the other question: whose room is about to go.
+
+    Every account is probed, which the ordinary path deliberately avoids: a
+    probe presents that account's own token from this address. Asking for this
+    mode is asking for that, and `rank_expiring` cannot order what it has not
+    measured.
+
+    None when nothing qualifies. The caller then makes the ordinary pick: the
+    flag asks for a preference, not for a failure.
+    """
+    try:
+        names = api.list_accounts(cfg, provider.NAME, die)
+    except api.Unreachable as exc:
+        warn("%s — --expiring-first needs every account measured; "
+             "falling back to the ordinary pick" % exc)
+        return None
+    if not names:
+        return None
+
+    rows = accounts.probe_all(cfg, provider, names)
+    credentials.ensure(provider, rows)
+    order = accounts.expiring_order(cfg, rows)
+    if not order:
+        warn("--expiring-first: no account is under %d%% used with a reset it "
+             "could report — using the ordinary pick"
+             % config.expiring_ceiling(cfg))
+        return None
+
+    best = order[0]
+    warn("%s (%s) — %d%% left, resets in %s — taken: its window resets first"
+         % (best["account"], best["plan"], accounts.headroom(best),
+            table.human(best["resets_in"])))
+    if preferred and preferred != best["account"]:
+        # Said out loud, not refused: on every harness we wrap the sessions of
+        # all accounts reach one directory, so the resume still finds this one.
+        # A harness that kept sessions inside the account's own profile would
+        # need the flag ignored here instead.
+        warn("this session last ran on %s — --expiring-first moves it to %s"
+             % (preferred, best["account"]))
+    if best.get("auth"):
+        return best["account"], best["auth"]
+    return _named(cfg, provider, best["account"])
+
+
+def resolve(cfg, provider, explicit, preferred=None, expiring=False):
     """(account, auth) for this run.
 
     `preferred` is the account a resumed session last ran on. It takes the
     default's place as the account to try first — with the same room check, so
     a session whose account has since run dry still moves elsewhere.
+
+    `expiring` asks for the window closest to its reset instead of the fullest
+    one. An account named outright still wins: the flag is a preference among
+    the accounts we would have chosen between, not an override of a decision
+    somebody already made.
     """
     if explicit:
         return _named(cfg, provider, explicit)
+
+    if expiring:
+        picked = _expiring(cfg, provider, preferred)
+        if picked:
+            return picked
 
     home = preferred or config.home_account(cfg, provider.NAME)
     if preferred and preferred != config.home_account(cfg, provider.NAME):

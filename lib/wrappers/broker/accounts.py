@@ -182,6 +182,46 @@ def rank(row):
     )
 
 
+# A window that has not reported a reset sorts after every window that has.
+# None is not "now": an account whose reset is unknown must never look like the
+# one about to refresh, or `--expiring-first` would send every run to the one
+# account it knows least about.
+NO_RESET = float("inf")
+
+
+def rank_expiring(row):
+    """Usable first, then the window that resets SOONEST, then the emptiest.
+
+    `rank` above keeps the fullest account in front, which is right when a
+    window has days to run. This is for the other question: which room is about
+    to disappear. The nearest reset wins, and a tie between two windows that
+    reset together goes to the one with less left in it — finishing a window
+    off costs nothing, and leaving it half used loses whatever was in it.
+    """
+    return (
+        1 if row["error"] else 0,
+        1 if row["blocked"] else 0,
+        0 if measured(row) else 1,
+        row["resets_in"] if row["resets_in"] is not None else NO_RESET,
+        headroom(row),
+    )
+
+
+def expiring_order(cfg, rows):
+    """`rows` that --expiring-first may use, nearest reset first.
+
+    Dropped: anything that failed, is rate-limited, or was not measured, and
+    anything already at the ceiling. The ceiling is the only floor this mode
+    has. See config.EXPIRING_CEILING for why it is so much higher than
+    min_headroom.
+    """
+    ceiling = config.expiring_ceiling(cfg)
+    usable = [r for r in rows
+              if not r["error"] and not r["blocked"] and measured(r)
+              and (r["used"] or 0) < ceiling]
+    return sorted(usable, key=rank_expiring)
+
+
 def would_pick(cfg, provider, rows):
     """Which account a bare run lands on — the same rules `select` uses."""
     home = config.home_account(cfg, provider.NAME)

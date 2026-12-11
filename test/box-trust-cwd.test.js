@@ -27,7 +27,7 @@ sys.path.insert(0, ${JSON.stringify(engine)})
 from broker.box import extras, run
 from broker.providers import codex
 extras._passwd_file = lambda *args: None
-cmd = run.command(codex, "demo", {"rw": [${JSON.stringify(tree)}], "mcp": False}, [], {})
+cmd = run.command(codex, "demo", {"rw": [${JSON.stringify(tree)}], "trust": True, "mcp": False}, [], {})
 print(json.dumps([cmd[i + 1] for i, part in enumerate(cmd) if part == "--mount"]))
 `;
   // Started INSIDE the rw tree, which is the case that was broken.

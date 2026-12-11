@@ -50,6 +50,16 @@ DEFAULT_URL = os.environ.get("BROKER_URL")
 # Below it, look for room elsewhere. Override with "min_headroom" in the config.
 MIN_HEADROOM = 20
 
+# What `--expiring-first` still counts as usable, as a percent of the window
+# USED. The ordinary floor above keeps 20 per cent of a window in reserve, which
+# is right when the window has days to run: a run that stops halfway costs more
+# than the room it saved. An expiring window is the opposite case. Whatever is
+# left in it disappears at the reset, so there is nothing to reserve it for, and
+# the only number that matters is whether a run can start at all.
+#
+# Override with "expiring_ceiling" in the config.
+EXPIRING_CEILING = 98
+
 
 def load(die):
     """Read the config, or explain what to run. `die` reports and exits."""
@@ -85,6 +95,10 @@ def url_of(cfg):
 
 def min_headroom(cfg):
     return cfg.get("min_headroom", MIN_HEADROOM)
+
+
+def expiring_ceiling(cfg):
+    return cfg.get("expiring_ceiling", EXPIRING_CEILING)
 
 
 def home_account(cfg, provider=None):

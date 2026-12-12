@@ -41,7 +41,6 @@ BOX_REFRESH_URLS = ("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "CODEX_REVOKE_TOKEN_URL_
 # this list and not its opposite: see box/clones.py, readonly().
 BOX_READONLY = (
     "~/.codex/AGENTS.md",
-    "~/.codex/RTK.md",
     "~/.codex/rules",
     "~/.codex/skills",
     "~/.codex/prompts",

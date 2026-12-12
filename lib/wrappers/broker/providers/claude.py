@@ -49,7 +49,6 @@ BOX_SECRETS = ()
 # this list and not its opposite: see box/clones.py, readonly().
 BOX_READONLY = (
     "~/.claude/CLAUDE.md",
-    "~/.claude/RTK.md",
     "~/.claude/hooks",
     "~/.claude/skills",
     "~/.claude/agents",

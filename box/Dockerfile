@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Pinned rather than floating: an image whose harness version changes between
 # builds is an image you cannot reproduce a bug in. Raise them deliberately.
 ARG CLAUDE_VERSION=2.1.346
-ARG CODEX_VERSION=0.172.0
+ARG CODEX_VERSION=0.177.1
 # bun is a project dependency, not a harness one: repositories pin it in
 # "packageManager", and without it `bun install` and every script that shells out
 # to it fails inside the box while working fine outside.
@@ -81,10 +81,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # agy ships platform archives rather than an npm package, so it comes from its
 # own release. gh and glab are here because work that ends in a pull or merge
 # request should not have to leave the box to finish.
-# rtk trims command output before it reaches the model. It hooks every tool use,
-# so bridging it to the host would cost a round trip per command — it belongs in
-# the image.
-ARG RTK_VERSION=1.1.0
 ARG AGY_VERSION=1.5.29
 ARG GH_VERSION=2.103.3
 ARG GLAB_VERSION=1.128.0
@@ -94,13 +90,6 @@ RUN set -eux; \
     case "$arch" in arm64) agy_arch=arm64; gh_arch=arm64; glab_arch=arm64; leaks_arch=arm64; oc_arch=arm64 ;; \
                     amd64) agy_arch=x64;   gh_arch=amd64; glab_arch=amd64; leaks_arch=x64;   oc_arch=x64   ;; \
                     *) echo "unsupported architecture: $arch" >&2; exit 1 ;; esac; \
-    case "$arch" in arm64) rtk_target=aarch64-unknown-linux-gnu ;; \
-                    amd64) rtk_target=x86_64-unknown-linux-musl ;; esac; \
-    curl -fsSL -o /tmp/rtk.tar.gz \
-      "https://github.com/rtk-ai/rtk/releases/download/v${RTK_VERSION}/rtk-${rtk_target}.tar.gz"; \
-    tar -xzf /tmp/rtk.tar.gz -C /tmp; \
-    install -m 0755 "$(find /tmp -maxdepth 2 -name rtk -type f | head -1)" /usr/local/bin/rtk; \
-    rm -rf /tmp/rtk.tar.gz; \
     curl -fsSL -o /tmp/agy.tar.gz \
       "https://github.com/google-antigravity/antigravity-cli/releases/download/${AGY_VERSION}/agy_cli_linux_${agy_arch}.tar.gz"; \
     tar -xzf /tmp/agy.tar.gz -C /tmp; \
@@ -126,7 +115,7 @@ RUN set -eux; \
     rm -rf /tmp/agy.tar.gz /tmp/opencode.tar.gz /tmp/gh.tar.gz /tmp/glab.tar.gz \
            /tmp/gitleaks.tar.gz /tmp/gitleaks /tmp/gh_* /tmp/bin; \
     agy --version; opencode --version; gh --version | head -1; \
-    glab --version | head -1; rtk --version; gitleaks version
+    glab --version | head -1; gitleaks version
 
 # Browser tests need a browser, and the one this machine runs: the pin follows
 # the host like every other tool here, so a hand-written version can never ship
@@ -162,7 +151,7 @@ RUN npm install -g --no-fund --no-audit playwright@${PLAYWRIGHT_VERSION} \
 # The repository has no release tags, but every commit raises the version in
 # pyproject.toml, so the commit that first declared this version is the one the
 # machine reports. Installed outside $HOME for the same reason as the browsers.
-ARG MEDULLA_VERSION=4.98.10
+ARG MEDULLA_VERSION=4.98.12
 RUN set -eux; \
     git clone -q https://github.com/skopanev/medulla.git /tmp/medulla; \
     commit="$(git -C /tmp/medulla log --format=%H -G "^version = \"${MEDULLA_VERSION}\"\$" -- pyproject.toml | tail -1)"; \

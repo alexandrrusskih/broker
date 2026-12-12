@@ -87,7 +87,7 @@ test("a hook script the host settings name is read-only too", async (t) => {
         { type: "command", command: `bash '${inside}' session` },
         { type: "command", command: `bash "${spaced}" session` },
         { type: "command", command: outside },
-        { type: "command", command: "rtk hook claude" },
+        { type: "command", command: "formatter hook claude" },
       ] }],
     },
   }));

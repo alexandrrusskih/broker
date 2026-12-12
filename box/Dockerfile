@@ -81,7 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # agy ships platform archives rather than an npm package, so it comes from its
 # own release. gh and glab are here because work that ends in a pull or merge
 # request should not have to leave the box to finish.
-ARG AGY_VERSION=1.5.29
+ARG AGY_VERSION=1.5.30
 ARG GH_VERSION=2.103.3
 ARG GLAB_VERSION=1.128.0
 ARG GITLEAKS_VERSION=8.30.1

@@ -79,3 +79,34 @@ print("reuse:", mcpbridge.running("probe", "")["command"] == state["command"])
   assert.match(out, /reuse: True/, "a matching command is reused");
   assert.equal(live.exitCode, null, "and the listener is still up");
 });
+
+test("a listener that dies does not remove the record of the one that replaced it", async (t) => {
+  const dir = await temp(t);
+  const env = { ...process.env, HOME: dir, PYTHONDONTWRITEBYTECODE: "1" };
+  for (const name of Object.keys(env)) if (name.startsWith("HERDR_")) delete env[name];
+  const where = { cwd: path.join(root, "lib", "wrappers"), env, stdio: "ignore" };
+  const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
+
+  // Two listeners share one key for as long as it takes to retire the first.
+  // The second one wrote the record, so the first one must leave it alone.
+  const first = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"], where);
+  t.after(() => { try { first.kill("SIGKILL"); } catch (_e) {} });
+  const one = await waitForState(statePath);
+  assert.ok(one, "the first listener publishes its port");
+
+  const second = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"], where);
+  t.after(() => { try { second.kill("SIGKILL"); } catch (_e) {} });
+  let two = null;
+  for (let i = 0; i < 100 && (!two || two.pid === one.pid); i++) {
+    two = await waitForState(statePath);
+    if (!two || two.pid === one.pid) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.notEqual(two.pid, one.pid, "the second listener takes the record over");
+
+  first.kill("SIGTERM");
+  await new Promise((resolve) => { first.once("exit", resolve); setTimeout(resolve, 5000); });
+  await new Promise((r) => setTimeout(r, 500));
+
+  const after = JSON.parse(await fs.readFile(statePath, "utf8"));
+  assert.equal(after.pid, two.pid, "the record of the live listener survives the dead one");
+});

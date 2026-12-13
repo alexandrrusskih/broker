@@ -639,7 +639,21 @@ def serve(name, command, key=""):
         # Before the state file goes: a reader that sees no file and a live
         # server would have nothing to connect to and no way to say why.
         live.close()
+        # Only if the record still describes THIS listener. Two listeners can
+        # hold one key for a short time, because the key is made of the
+        # caller's identity and not of the command: box/mcp.py retires the old
+        # one when a command changes, and until that is done both are up. The
+        # removal used to be unconditional, so the one that died took the
+        # record of the one that lived, and the next caller found no record
+        # and started a third. Measured on finik, 13 December: a box raised a
+        # new listener on every run, and four-hour idle timeouts kept them all.
         try:
-            os.remove(path)
-        except OSError:
-            pass
+            with open(path) as fh:
+                mine = json.load(fh).get("pid") == os.getpid()
+        except (OSError, ValueError):
+            mine = False
+        if mine:
+            try:
+                os.remove(path)
+            except OSError:
+                pass

@@ -9,7 +9,8 @@ import sys
 from ..out import die, warn
 # Imported as modules, not as names: a test that replaces one of these replaces
 # it where it lives, and a bound name here would keep pointing at the original.
-from . import (browser, clones, environ, extras, harness, herdr, http_mcp, mcp, nested,
+from . import (browser, clones, environ, extras, harness, hc, herdr, http_mcp, mcp,
+               nested,
                report, shim)
 from .mcp import HOST_GATEWAY
 from .paths import USUAL_BINS, _bind, _mount, _paths, expand, home_dir, which
@@ -182,9 +183,13 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
     cmd += extras.gitlab(profile, env, name, home)
     # The terminal manager, for a box that was told it may reach it. Its own
     # socket cannot cross into a container on this platform, so the command
-    # crosses instead — see box/herdr.py. The browser bridge is the same
-    # shape: the window opens on the host, only the URL crosses.
-    bridged = herdr.mount(provider, profile, name) + browser.mount(profile, name)
+    # crosses instead — see box/hc.py. Both names are offered because the
+    # fleet moved from the herdr CLI to herdr-core, and a profile may still
+    # name either. The browser bridge is the same shape: the window opens on
+    # the host, only the URL crosses.
+    bridged = (hc.mount(provider, profile, name)
+               + herdr.mount(provider, profile, name)
+               + browser.mount(profile, name))
     cmd += bridged
 
     writable = list(_paths(profile, "rw"))

@@ -3,9 +3,12 @@
 import hashlib
 import json
 import os
+import re
+import socket
 import stat
 
 from .. import config
+from ..out import warn
 from .mcp import HOST_GATEWAY
 from .paths import window_key
 
@@ -228,6 +231,87 @@ def _put(path, body):
     return path
 
 
+def _beside(out):
+    """The connector file names that already sit beside this --out path."""
+    directory = os.path.dirname(out) or "."
+    stem = os.path.basename(out) + "-"
+    try:
+        return [e for e in os.listdir(directory)
+                if e.startswith(stem) and len(e) == len(stem) + 8]
+    except OSError:
+        return []
+
+
+def _connector_port(body):
+    """The port a connector dials, or None when the text does not say.
+
+    Both templates put it in one assignment, and the name is the same in
+    either language: `HOST, PORT, TOKEN = ...` in python, `const HOST = ...,
+    PORT = ...` in node.
+    """
+    found = re.search(r"PORT\s*=\s*(\d+)|PORT,\s*TOKEN\s*=\s*[^,]+,\s*(\d+)", body)
+    if not found:
+        return None
+    return int(found.group(1) or found.group(2))
+
+
+def _answers(port):
+    """Whether anything is listening where a connector points."""
+    from .. import mcpserve
+
+    try:
+        with socket.create_connection((mcpserve.bind_address(), port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _sweep_dead_connectors(out, keep):
+    """Remove the connectors beside this one whose listener is gone.
+
+    A connector's path carries a digest of its body, and the body carries the
+    listener's port and secret. So a new listener means a new path, and _put
+    leaves the old file alone on purpose: a container may still have it
+    mounted and running.
+
+    A connector whose port nobody answers is the other case. A listener never
+    comes back on the port it had — the next one binds a fresh one — so that
+    file can only mislead. Left in place it gives a caller that mounts a
+    remembered name a file that exists, a mount that succeeds, and nothing at
+    the far end. Measured on finik, 13 December: every bridged server in one
+    container read as "mounted but no listener" at the same moment, because
+    every listener had been replaced at the same moment. Removing the file
+    turns that into "bind source path does not exist", which says where the
+    fault is.
+    """
+    directory = os.path.dirname(out) or "."
+    stem = os.path.basename(out) + "-"
+    try:
+        beside = os.listdir(directory)
+    except OSError:
+        return []
+    gone = []
+    for entry in beside:
+        if not entry.startswith(stem) or len(entry) != len(stem) + 8:
+            continue
+        path = os.path.join(directory, entry)
+        if os.path.realpath(path) == os.path.realpath(keep):
+            continue
+        try:
+            with open(path) as fh:
+                port = _connector_port(fh.read())
+        except OSError:
+            continue
+        if port is None or _answers(port):
+            continue  # unreadable or still answering: leave it alone
+        try:
+            os.unlink(path)
+            gone.append(entry)
+        except OSError:
+            pass
+    return gone
+
+
 def _write(path, name, live, lang="py", target="container"):
     """The connector itself, written atomically and 0700.
 
@@ -350,4 +434,15 @@ def connect_mcp(name, command, out, env=None, roots=(), inherit=(), lang="py",
     live = _start_bridge(name, server, profile, [str(r) for r in roots])
     if not live:
         raise LookupError("no listener for the %r MCP server could be started" % name)
-    return _write(out, name, live, lang, target)
+    before = set(_beside(out))
+    path = _write(out, name, live, lang, target)
+    # Say it out loud when the path moved. The caller has to mount THIS path,
+    # and a pipeline that mounts a name of its own gets a file that exists and
+    # a listener that does not. Silence here cost crew a conveyor for an hour.
+    if before and os.path.basename(path) not in before:
+        warn("the %s connector is at a new path, because its listener is new: %s "
+             "— mount this one, not the name you had" % (name, path))
+    for dead in _sweep_dead_connectors(out, path):
+        warn("removed a stale %s connector beside it: %s — nothing answered its port"
+             % (name, dead))
+    return path

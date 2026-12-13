@@ -72,13 +72,21 @@ def running(name, key="", verify=True):
     # start time recorded when the listener came up settles it: it matches for
     # the process that wrote the file and for no other.
     #
-    # Written by a listener that did not record one yet, the field is missing,
-    # and then the pid is all there is — the old behaviour, for the few minutes
-    # it takes those to be replaced.
+    # A record with no start time in it was written by an older listener. That
+    # used to fall back to the pid alone, on the reasoning that such records
+    # last only the few minutes it takes to replace them. They do not: a
+    # listener removes a record only when it still names itself, so one left by
+    # a process that was killed outright stays until something writes over it.
+    # So a record that cannot be checked is not used. The cost is one listener
+    # started that need not have been. The cost of the other answer is a
+    # connector wired to a stranger's port, which reads as answers carrying an
+    # id nobody asked about.
     from .mcpserve import started
 
     was = state.get("started")
-    if verify and was and started(state["pid"]) != was:
+    if verify and not was:
+        return None
+    if verify and started(state["pid"]) != was:
         return None
     return state
 

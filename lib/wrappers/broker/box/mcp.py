@@ -8,7 +8,6 @@ server's own command path there.
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -196,53 +195,6 @@ def _complain(name, server, profile, bridge_env):
                  % (name, variable, value))
 
 
-def _retire(name, key, live):
-    """Take down the listener for this key, because its command changed.
-
-    The key says WHICH listener this is, and it is made of the caller's
-    identity, not of the command. So a server whose command changes keeps the
-    key it had. Starting the replacement beside the old one is not enough:
-    both are then alive under one key, the state file holds one record, and
-    the next caller gets whichever wrote it last.
-
-    Measured on finik, 13 December, when the sentry server moved off
-    mcp-remote onto a token: the box reached the listener from the day
-    before, which still tried an OAuth sign-in that no person could complete,
-    and every session reported the server as timed out after 30 seconds. The
-    host ran the new command correctly the whole time.
-
-    A listener catches SIGTERM so that its own finally runs and the servers it
-    spawned go down with it. So this waits, and it does not wait forever: a
-    process that has already exited stays in the table as a zombie until its
-    parent reaps it, and no signal tells the two apart.
-    """
-    from .. import mcpserve
-
-    pid = live.get("pid")
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except (OSError, TypeError):
-        pid = None
-    for _ in range(50):
-        if pid is None:
-            break
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            break
-        time.sleep(0.1)
-    # The record goes whatever happened above. While it is on disk, the poll
-    # that waits for the replacement can return the listener being replaced,
-    # which is the whole fault this function exists to stop.
-    path = mcpserve._state_file(name, key)
-    try:
-        with open(path) as fh:
-            if json.load(fh).get("pid") == live.get("pid"):
-                os.unlink(path)
-    except (OSError, ValueError):
-        pass
-
-
 def _start_bridge(name, server, profile, projects):
     """Make sure a listener for this server is up, and say how to reach it."""
     from .. import mcpbridge
@@ -286,8 +238,6 @@ def _start_bridge(name, server, profile, projects):
     live = mcpbridge.running(name, key)
     if live and live.get("command") == server["command"]:
         return live
-    if live:
-        _retire(name, key, live)
     # Where the package is imported FROM — this file sits in broker/box/, so
     # three levels up. It was two before the engine was split into modules,
     # and the bridge silently stopped starting: "the bridge did not come up",
@@ -320,7 +270,7 @@ def _start_bridge(name, server, profile, projects):
         warn("could not open the %s bridge log: %s" % (name, exc))
         errors = subprocess.DEVNULL
     try:
-        subprocess.Popen(
+        child = subprocess.Popen(
             [sys.executable, "-m", "broker.mcpbridge", "serve", name, "--key", key, "--"]
             + server["command"],
             cwd=workspace,
@@ -337,12 +287,35 @@ def _start_bridge(name, server, profile, projects):
         if errors is not subprocess.DEVNULL:
             errors.close()
     for _ in range(50):
-        # Not verified: we are waiting for the listener this call just
-        # started, so asking the system about its pid fifty times over would
-        # only spend processes on an answer we already have.
+        # Wait for the record of the listener THIS call started, by its pid.
+        #
+        # Any other record is the wrong answer, and two kinds of wrong record
+        # are on disk. A listener is named by a key made of the caller's
+        # identity and not of the command, so a server whose command changes
+        # keeps its key and its old listener stays up: the wait used to return
+        # that one, and the box then reached a server started with the command
+        # it had the day before. Measured on finik, 13 December, when the
+        # sentry server moved off mcp-remote onto a token.
+        #
+        # The other kind is a record whose process is gone. This wait does not
+        # verify a pid — the start time costs a subprocess, fifty times over —
+        # so a record is accepted on `os.kill(pid, 0)` alone, and pids are
+        # handed out again. Then the connector is written with a port and a
+        # secret belonging to nothing, or to a stranger's listener, which
+        # reads as answers carrying an id nobody asked about. The pid of the
+        # child settles both: it is ours, and it is this minute's.
+        #
+        # Nothing is stopped here. Taking the old listener down was tried and
+        # withdrawn the same day: a connector made by `broker box connect`
+        # comes through this function too, so the signal reached a listener a
+        # live container was talking to, and its stream died mid-answer. Two
+        # listeners under one key are harmless once each caller is given the
+        # one it started. The idle one goes by its own timeout.
         live = mcpbridge.running(name, key, verify=False)
-        if live:
+        if live and live.get("pid") == child.pid:
             return live
+        if child.poll() is not None:
+            break  # it is gone; the log says why, and the wait would be empty
         time.sleep(0.1)
     warn("the %s MCP bridge did not come up — it will be missing inside the box. "
          "What it said on the way is in %s" % (name, mcpserve.log_file(name, key)))

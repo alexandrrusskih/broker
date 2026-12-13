@@ -1,6 +1,9 @@
 // A bridged server whose command changes. The key that names a listener is made
 // of the caller's identity, not of the command, so the old listener keeps the
-// key and stays up. It must be taken down, not left beside its replacement.
+// key and stays up. The caller must still be given the command it asked for —
+// and nothing may be stopped to make that true: a connector built by
+// `broker box connect` comes through the same function, and a live container
+// was talking to it.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -8,87 +11,89 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { root, temp, engine } = require("./helpers");
 
-async function waitForState(statePath) {
+const wrappers = () => path.join(root, "lib", "wrappers");
+
+function clean(dir) {
+  const env = { ...process.env, HOME: dir, PYTHONDONTWRITEBYTECODE: "1" };
+  // No Herdr variables: the listener is then keyed by nothing and lands on the
+  // plain name, which keeps the state path predictable here.
+  for (const name of Object.keys(env)) if (name.startsWith("HERDR_")) delete env[name];
+  return env;
+}
+
+async function waitForState(statePath, until = () => true) {
   for (let i = 0; i < 100; i++) {
-    try { return JSON.parse(await fs.readFile(statePath, "utf8")); }
-    catch (_e) { await new Promise((r) => setTimeout(r, 50)); }
+    try {
+      const state = JSON.parse(await fs.readFile(statePath, "utf8"));
+      if (until(state)) return state;
+    } catch (_e) { /* not written yet */ }
+    await new Promise((r) => setTimeout(r, 50));
   }
   return null;
 }
 
-test("a listener whose command changed is taken down and its record removed", async (t) => {
+test("a caller gets the command it asked for, and the old listener is left alone", async (t) => {
   const dir = await temp(t);
-  const env = { ...process.env, HOME: dir, PYTHONDONTWRITEBYTECODE: "1" };
-  for (const name of Object.keys(env)) if (name.startsWith("HERDR_")) delete env[name];
-
-  // `cat` stands in for the OLD command of a bridged server.
-  const old = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"],
-    { cwd: path.join(root, "lib", "wrappers"), env, stdio: "ignore" });
-  t.after(() => { try { old.kill("SIGKILL"); } catch (_e) {} });
-
+  const env = clean(dir);
   const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
-  const state = await waitForState(statePath);
-  assert.ok(state, "the listener should publish its port");
-  assert.equal(state.command[0], "cat", "the record names the old command");
 
+  // The OLD command, under the key this caller will also land on.
+  const old = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"],
+    { cwd: wrappers(), env, stdio: "ignore" });
+  t.after(() => { try { old.kill("SIGKILL"); } catch (_e) {} });
+  const before = await waitForState(statePath);
+  assert.ok(before, "the first listener publishes its port");
+  assert.deepEqual(before.command, ["cat"], "the record names the old command");
+
+  // The same server, a new command. _start_bridge must not hand back the
+  // listener it set out to replace.
   const out = engine(`
-from broker.box import mcp
-from broker import mcpbridge
-import json
-state = json.load(open(${JSON.stringify(statePath)}))
-mcp._retire("probe", "", state)
-print("state file gone:", not __import__("os").path.exists(${JSON.stringify(statePath)}))
-print("running says:", mcpbridge.running("probe", ""))
+from broker.box.mcp import _start_bridge
+server = {"command": ["cat", "-u"], "env": {}, "inherit": []}
+live = _start_bridge("probe", server, {}, [])
+print("command:", live and live["command"])
+print("pid:", live and live["pid"])
 `, { HOME: dir });
 
-  // Nothing may stay behind that the poll for the replacement could return.
-  assert.match(out, /state file gone: True/, "the record of the retired listener is removed");
-  assert.match(out, /running says: None/, "running() no longer offers the retired listener");
+  assert.match(out, /command: \['cat', '-u'\]/, "the listener returned runs the new command");
+  const pid = Number(/pid: (\d+)/.exec(out)[1]);
+  assert.notEqual(pid, before.pid, "it is not the listener that was already there");
 
-  // And the process itself is finished. A zombie counts: it has exited, and
-  // only its parent's reap is missing.
-  const gone = await new Promise((resolve) => {
-    if (old.exitCode !== null || old.signalCode !== null) return resolve(true);
-    old.once("exit", () => resolve(true));
-    setTimeout(() => resolve(old.exitCode !== null || old.signalCode !== null), 8000);
-  });
-  assert.ok(gone, "the retired listener exits, so its port stops answering");
+  // Nothing was stopped. This is the part that broke crew: the signal reached
+  // a listener a live container was talking to, and its stream died
+  // mid-answer.
+  assert.equal(old.exitCode, null, "the old listener is still running");
+  assert.equal(old.signalCode, null, "and it was sent no signal");
 });
 
-test("a listener with the same command is kept, not retired", async (t) => {
+test("a listener with the same command is reused, and no second one is started", async (t) => {
   const dir = await temp(t);
-  const env = { ...process.env, HOME: dir, PYTHONDONTWRITEBYTECODE: "1" };
-  for (const name of Object.keys(env)) if (name.startsWith("HERDR_")) delete env[name];
+  const env = clean(dir);
+  const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
 
   const live = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"],
-    { cwd: path.join(root, "lib", "wrappers"), env, stdio: "ignore" });
+    { cwd: wrappers(), env, stdio: "ignore" });
   t.after(() => { try { live.kill("SIGKILL"); } catch (_e) {} });
-
-  const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
   const state = await waitForState(statePath);
-  assert.ok(state, "the listener should publish its port");
+  assert.ok(state, "the listener publishes its port");
 
-  // The decision _start_bridge makes before it starts anything: same command,
-  // reuse. Reading it here keeps the two halves of that branch honest.
   const out = engine(`
-from broker import mcpbridge
-import json
-state = json.load(open(${JSON.stringify(statePath)}))
-print("reuse:", mcpbridge.running("probe", "")["command"] == state["command"])
+from broker.box.mcp import _start_bridge
+server = {"command": ["cat"], "env": {}, "inherit": []}
+print("pid:", _start_bridge("probe", server, {}, [])["pid"])
 `, { HOME: dir });
-  assert.match(out, /reuse: True/, "a matching command is reused");
-  assert.equal(live.exitCode, null, "and the listener is still up");
+  assert.match(out, new RegExp(`pid: ${state.pid}\\b`), "the live listener is reused as it is");
+  assert.equal(live.exitCode, null, "and it is still up");
 });
 
 test("a listener that dies does not remove the record of the one that replaced it", async (t) => {
   const dir = await temp(t);
-  const env = { ...process.env, HOME: dir, PYTHONDONTWRITEBYTECODE: "1" };
-  for (const name of Object.keys(env)) if (name.startsWith("HERDR_")) delete env[name];
-  const where = { cwd: path.join(root, "lib", "wrappers"), env, stdio: "ignore" };
+  const env = clean(dir);
+  const where = { cwd: wrappers(), env, stdio: "ignore" };
   const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
 
-  // Two listeners share one key for as long as it takes to retire the first.
-  // The second one wrote the record, so the first one must leave it alone.
+  // Two listeners hold one key for as long as the idle one takes to go. The
+  // second wrote the record, so the first must leave it alone on the way out.
   const first = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"], where);
   t.after(() => { try { first.kill("SIGKILL"); } catch (_e) {} });
   const one = await waitForState(statePath);
@@ -96,12 +101,8 @@ test("a listener that dies does not remove the record of the one that replaced i
 
   const second = spawn("python3", ["-m", "broker.mcpbridge", "serve", "probe", "--", "cat"], where);
   t.after(() => { try { second.kill("SIGKILL"); } catch (_e) {} });
-  let two = null;
-  for (let i = 0; i < 100 && (!two || two.pid === one.pid); i++) {
-    two = await waitForState(statePath);
-    if (!two || two.pid === one.pid) await new Promise((r) => setTimeout(r, 50));
-  }
-  assert.notEqual(two.pid, one.pid, "the second listener takes the record over");
+  const two = await waitForState(statePath, (s) => s.pid !== one.pid);
+  assert.ok(two, "the second listener takes the record over");
 
   first.kill("SIGTERM");
   await new Promise((resolve) => { first.once("exit", resolve); setTimeout(resolve, 5000); });
@@ -109,4 +110,35 @@ test("a listener that dies does not remove the record of the one that replaced i
 
   const after = JSON.parse(await fs.readFile(statePath, "utf8"));
   assert.equal(after.pid, two.pid, "the record of the live listener survives the dead one");
+});
+
+test("a stale record is not handed out, even when its pid is alive again", async (t) => {
+  const dir = await temp(t);
+  const env = clean(dir);
+  const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
+  await fs.mkdir(path.dirname(statePath), { recursive: true });
+
+  // A record left by a listener that was killed outright, whose pid has since
+  // been handed to something else. `sleep` stands in for that something: alive,
+  // listening to nothing, and not ours.
+  const stranger = spawn("sleep", ["30"], { stdio: "ignore" });
+  t.after(() => { try { stranger.kill("SIGKILL"); } catch (_e) {} });
+  await fs.writeFile(statePath, JSON.stringify({
+    host: "127.0.0.1", port: 9, token: "stale", command: ["cat"],
+    pid: stranger.pid, identity: "",
+  }));
+
+  const out = engine(`
+from broker.box.mcp import _start_bridge
+server = {"command": ["cat"], "env": {}, "inherit": []}
+live = _start_bridge("probe", server, {}, [])
+print("pid:", live and live["pid"])
+print("port:", live and live["port"])
+print("token is stale:", bool(live) and live["token"] == "stale")
+`, { HOME: dir });
+
+  assert.doesNotMatch(out, new RegExp(`pid: ${stranger.pid}\\b`), "the stranger's pid is not returned");
+  assert.doesNotMatch(out, /port: 9\b/, "nor its port");
+  assert.match(out, /token is stale: False/, "nor its secret");
+  assert.equal(stranger.exitCode, null, "and the stranger is left alone");
 });

@@ -254,9 +254,29 @@ def _start_bridge(name, server, profile, projects):
     bridge_env = dict(bridge_env)
     bridge_env["PYTHONPATH"] = os.pathsep.join(
         [engine] + ([bridge_env["PYTHONPATH"]] if bridge_env.get("PYTHONPATH") else []))
-    workspace = os.path.realpath(projects[0]) if projects else engine
+    # A box with no project of its own used to start its servers in `engine`,
+    # the broker's OWN installed lib/wrappers. That directory does not survive
+    # an upgrade: bun renames the package to .old-<hash> and then removes it.
+    # A listener outlives the box that asked for it, so it kept a working
+    # directory that had been unlinked, and every server it spawned afterwards
+    # died at once with "ENOENT: process.cwd failed, uv_cwd".
+    #
+    # Measured on finik, 15 December: listener pid 55370, alive 1 d 18 h, cwd
+    # .bun/install/global/node_modules/.old-8FAF7E088578E628/lib/wrappers,
+    # gone from disk. Six deaths in under five seconds each tripped the
+    # breaker, and the refusal reached Crew as "a different MCP response".
+    # Found by crew/pm from the bridge log, which is the one place it showed.
+    #
+    # So the fallback is the broker's own state directory: the broker makes it,
+    # an upgrade never replaces it, and nothing in it invites watching.
+    stable = mcpserve.state_dir()
+    try:
+        os.makedirs(stable, exist_ok=True)
+    except OSError:
+        stable = os.path.expanduser("~")
+    workspace = os.path.realpath(projects[0]) if projects else stable
     if not os.path.isdir(workspace):
-        workspace = engine
+        workspace = stable
     # stderr is a FILE, not DEVNULL. A session's server inherits whatever the
     # listener was given, so DEVNULL here discarded everything every bridged
     # server ever said about itself — including the line a server prints when

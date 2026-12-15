@@ -16,6 +16,12 @@ import termios
 import tty
 
 
+# The client this process relays for, so the signal guard can end it as well.
+# A module-level holder and not a closure: the guard is installed in start.py
+# before the client exists, and the handler needs whatever is running when the
+# signal lands, not what was running when the guard was set.
+_CHILD = None
+
 def _through_terminal(cmd, env=None):
     """Run the box with its terminal intact, and read what goes past.
 
@@ -74,6 +80,8 @@ def _through_terminal(cmd, env=None):
         interrupt = None
     child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
                              close_fds=True, env=env)
+    global _CHILD
+    _CHILD = child
     os.close(slave)
     tail = b""
     try:
@@ -136,7 +144,9 @@ def _through_terminal(cmd, env=None):
                 signal.signal(signal.SIGINT, interrupt)
             except ValueError:
                 pass
-    return child.wait(), tail
+    status = child.wait()
+    _CHILD = None
+    return status, tail
 # Putting the terminal back the way the harness found it.
 #
 # A harness in a box owns the terminal completely: it switches to the alternate
@@ -194,6 +204,20 @@ def _guard_terminal(saved):
     """
     def handler(number, _frame):
         _restore_terminal(saved)
+        # The pane is going away, so the client relaying into it has nothing
+        # left to relay. Tell it to end too. Without this line it is reparented
+        # to pid 1 and waits forever on a stream nothing will write to again:
+        # measured on finik on 15 December, two of them, 1 d 17 h and 2 d 19 h
+        # old, each holding 15 MB and no container at all.
+        #
+        # terminate() and not wait(): a handler must not block, and the status
+        # is of no interest to a process that is about to die of a signal.
+        child = _CHILD
+        if child is not None:
+            try:
+                child.terminate()
+            except OSError:  # already gone, which is the wanted end anyway
+                pass
         # Exit the way the signal would have, so anything waiting on this
         # process still sees a signal death rather than a plain status.
         signal.signal(number, signal.SIG_DFL)

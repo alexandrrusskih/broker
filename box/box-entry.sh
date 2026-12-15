@@ -16,7 +16,7 @@ set -e
 # `docker` — the wrapper below — asks for the daemon and waits for it; every
 # call after that finds it already running. A box that only ever reads code
 # never raises one at all.
-if [ "${BROKER_BOX_DOCKER:-}" = "1" ] && ! docker info >/dev/null 2>&1; then
+if [ "${BROKER_BOX_DOCKER:-}" = "1" ] && ! /usr/bin/docker info >/dev/null 2>&1; then
   rm -f /run/broker-docker-start
   mkfifo -m 0622 /run/broker-docker-start 2>/dev/null || true
 
@@ -24,7 +24,12 @@ if [ "${BROKER_BOX_DOCKER:-}" = "1" ] && ! docker info >/dev/null 2>&1; then
   # polling loop, no wakeups.
   (
     while read -r _ < /run/broker-docker-start; do
-      docker info >/dev/null 2>&1 && continue
+      # The real client, never the wrapper below. The wrapper writes to this
+      # same fifo and waits for a reader, and the only reader is this loop,
+      # which is busy running the wrapper: the box deadlocks and no daemon
+      # ever starts. /usr/local/bin comes before /usr/bin on PATH, so a plain
+      # `docker` here is the wrapper from the moment it is written.
+      /usr/bin/docker info >/dev/null 2>&1 && continue
       # Images come from the machine's own pull-through cache when there is
       # one: the first box to want Postgres downloads it, every box after that
       # copies it over the loopback. It also steps around a resolver that
@@ -38,7 +43,7 @@ if [ "${BROKER_BOX_DOCKER:-}" = "1" ] && ! docker info >/dev/null 2>&1; then
       # shellcheck disable=SC2086
       dockerd --host=unix:///var/run/docker.sock $mirror >/var/log/dockerd.log 2>&1 &
       waited=0
-      while ! docker info >/dev/null 2>&1; do
+      while ! /usr/bin/docker info >/dev/null 2>&1; do
         waited=$((waited + 1))
         if [ "$waited" -gt 60 ]; then
           echo "broker box: the docker daemon did not start; see /var/log/dockerd.log" >&2

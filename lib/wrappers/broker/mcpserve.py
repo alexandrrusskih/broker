@@ -586,7 +586,16 @@ def serve(name, command, key=""):
     port = listener.getsockname()[1]
 
     os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    # The working directory is recorded so a later caller can tell a usable
+    # listener from one whose directory has been deleted under it. getcwd()
+    # itself fails with ENOENT in exactly that case, which is the state this
+    # field exists to report, so a failure here records the emptiness.
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = ""
     state = {"host": host, "port": port, "token": token, "command": command,
+             "cwd": here,
              "pid": os.getpid(), "identity": key, "filtered": bool(policy),
              # The pid alone does not identify a process: pids are reused, and
              # a state file outlives the listener it describes. Its start time

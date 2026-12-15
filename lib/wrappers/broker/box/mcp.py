@@ -195,6 +195,25 @@ def _complain(name, server, profile, bridge_env):
                  % (name, variable, value))
 
 
+
+def _has_a_cwd(live):
+    """Whether this listener can still spawn anything at all.
+
+    A listener outlives the box that asked for it, and the directory it was
+    started in can be deleted while it runs — an upgrade of the broker itself
+    did exactly that. From then on every server it spawns dies at once with
+    "ENOENT: process.cwd failed, uv_cwd", and the client is told only that the
+    transport failed. Reusing such a listener hands a caller a dead end.
+
+    An older listener recorded no cwd at all. That is not evidence of a
+    deleted one, so it is treated as usable: a guess here would restart
+    healthy listeners for nothing. Found with crew/pm on finik, 15 December.
+    """
+    where = live.get("cwd")
+    if not where:
+        return True
+    return os.path.isdir(where)
+
 def _start_bridge(name, server, profile, projects):
     """Make sure a listener for this server is up, and say how to reach it."""
     from .. import mcpbridge
@@ -236,7 +255,7 @@ def _start_bridge(name, server, profile, projects):
 
     key = mcpbridge.identity_key(env=bridge_env, extra=tuple(matters))
     live = mcpbridge.running(name, key)
-    if live and live.get("command") == server["command"]:
+    if live and live.get("command") == server["command"] and _has_a_cwd(live):
         return live
     # Where the package is imported FROM — this file sits in broker/box/, so
     # three levels up. It was two before the engine was split into modules,

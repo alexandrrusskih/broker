@@ -76,3 +76,27 @@ print("pid_started" in src)
 `);
   assert.equal(got, "True");
 });
+
+test("a record matching by pid but not by identity is not ours to release", () => {
+  // The hazard: a dead launch whose pid the kernel gave to this process. Its
+  // record matches by number, and release() would delete another box's line.
+  const got = py(`
+import json, os, tempfile
+from broker.box import state
+d = tempfile.mkdtemp()
+p = os.path.join(d, "x.json")
+mine = state._proc_started(os.getpid())
+
+def check(rec):
+    json.dump(rec, open(p, "w"))
+    state.path = lambda box: p
+    return state._own("b") is not None
+
+print(check({"pid": os.getpid(), "pid_started": mine}))
+print(check({"pid": os.getpid(), "pid_started": mine + 1}))
+print(check({"pid": os.getpid()}))
+print(check({"pid": os.getpid() + 1, "pid_started": mine}))
+`);
+  // ours; a different identity; a legacy record with none; another pid
+  assert.equal(got, "True\nFalse\nTrue\nFalse");
+});

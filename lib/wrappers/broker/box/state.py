@@ -183,6 +183,18 @@ def _own(box):
         return None
     if not isinstance(entry, dict) or entry.get("pid") != os.getpid():
         return None
+    # The number alone is not us. A dead launch whose pid the kernel handed to
+    # this process leaves a record that matches by number and belongs to
+    # another box, and release() would then delete it as though it were ours.
+    # So when the record carries an identity, it must be OUR identity.
+    #
+    # A record without one is still treated as ours, on purpose: these were
+    # written before pid_started existed, and refusing them would stop a
+    # running box from ever releasing its own line. A leaked record is a
+    # smaller fault than a box that cannot clean up after itself.
+    was = entry.get("pid_started")
+    if isinstance(was, int) and was != _proc_started(os.getpid()):
+        return None
     return entry
 
 

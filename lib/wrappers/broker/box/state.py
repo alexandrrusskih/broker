@@ -47,6 +47,60 @@ def path(box):
     return os.path.join(root(), safe, window_key() + ".json")
 
 
+def _proc_started(pid):
+    """When the OS says this process began, or None if it cannot be read.
+
+    A pid is a number the kernel hands out again. "Is pid 2227 alive" is
+    therefore not a question about a session: on 16 December the state held a
+    record from 14 December whose group was long gone, and a reused number
+    would have made that record look alive.
+
+    A window of tolerance does not fix this. agntbus/pm put it exactly: a five
+    minute allowance does not protect against a number reused inside five
+    minutes, and under load macOS recycles them far faster than that. So this
+    is not a time comparison at all. It is an identity: the start time written
+    when the record was made must be the SAME start time the OS reports now.
+    One second of difference means a different process wearing the number.
+
+    ps is used because the reader of a record checks other processes the same
+    way, and one method for both sides cannot disagree with itself.
+    """
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = out.stdout.strip()
+    if not text:
+        return None
+    try:
+        return int(time.mktime(time.strptime(text)))
+    except ValueError:
+        return None
+
+
+def is_live(entry):
+    """Whether the launcher behind this record is still the one that wrote it.
+
+    Returns True, False, or None for "cannot tell". None is not False on
+    purpose: a record this cannot judge must be left alone, because taking a
+    live session out of routing loses the very wake that is being repaired.
+    Records written before pid_started existed return None for ever, and that
+    is correct - they carry nothing to identify the process with.
+    """
+    pid = entry.get("pid")
+    if not isinstance(pid, int):
+        return None
+    was = entry.get("pid_started")
+    if not isinstance(was, int):
+        return None
+    now = _proc_started(pid)
+    if now is None:
+        return False
+    return now == was
+
+
 def claim(box, provider, session, env=None, workdir=None):
     """Write it down before the container starts.
 
@@ -66,6 +120,10 @@ def claim(box, provider, session, env=None, workdir=None):
             "config_home": (env or {}).get(home_env) if home_env and home_env != "HOME" else None,
             "started_ms": int(time.time() * 1000),
             "pid": os.getpid(),
+            # The identity of that pid, not just its number. See
+            # _proc_started(): without this a reused number makes a dead
+            # record read as a live session.
+            "pid_started": _proc_started(os.getpid()),
         }, prefix=".state-")
     except OSError as exc:
         warn("could not note which pane this box belongs to (%s)" % exc)

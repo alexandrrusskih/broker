@@ -34,6 +34,25 @@ ENV_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
 # session history is keyed by the project's absolute path, which the box
 # preserves, so `--resume` inside the box finds the same sessions.
 BOX_HOME = ("~/.claude", "~/.claude.json")
+# ...except this, which does NOT travel whole. ~/.claude/projects holds one
+# directory per project ever opened, and every session transcript in it.
+#
+# Measured on finik, 16 December: 3138 project directories, 221397 files and
+# 22654 directories inside them, 40 GB. That is 244051 entries against a
+# kern.maxfilesperproc of 245760. Docker holds one host handle per file a
+# container touches inside a bind mount, so ONE walk of this tree very nearly
+# exhausts the descriptors a single process may hold, and takes half the
+# system file table with it. Caught twice in four minutes: 9278 descriptors to
+# 209591 between 08:17:19 and 08:17:50, with 571 of 600 sampled handles inside
+# this directory. The night before, the same tree helped fill the table for
+# real - page-ins then fail, a process takes SIGBUS on its own memory, and the
+# one that took it was launchd, so the kernel panicked.
+#
+# A box has no use for any of it but its own. The session key is the working
+# directory with the separators turned into dashes, so a box can only resume a
+# project it actually mounts; the other 3137 are unreachable inside it by
+# construction. Narrowing costs nothing and is not a trade.
+BOX_HOME_PRIVATE = ("~/.claude/projects",)
 # The account's own token never travels: it arrives in the environment from the
 # broker (CREDENTIALS = "env") and is never written to disk here at all.
 #

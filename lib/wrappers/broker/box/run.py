@@ -233,6 +233,11 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
         cmd += _unclaimed(cmd, _harness(other, profile, other_env, name, remote, mounted,
                                         projects, claimed, inherited, workdir))
 
+    # After every home is mounted, because it narrows one of them.
+    cmd += _private_history(provider, projects)
+    for other, _ in companions:
+        cmd += _unclaimed(cmd, _private_history(other, projects))
+
     for variable, value in sorted(inherited.items()):
         cmd += ["-e", "%s=%s" % (variable, value)]
     if claimed or bridged:
@@ -350,6 +355,46 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
 # storm; a memory ceiling does something different - it turns a box that needs
 # more into a box that is killed, and a build that would have finished slowly
 # does not finish at all. That is the owner's call per box, not a default.
+def _private_history(provider, projects):
+    """Give the box its OWN session history and none of anybody else's.
+
+    A harness may name part of its home that must not travel whole. The whole
+    of it is already mounted by now, so this covers the named subtree with a
+    tmpfs - empty, writable, the container's own - and then mounts the box's own
+    projects back on top of it. Docker orders mounts by the depth of their
+    target, so the deeper ones win wherever they overlap.
+
+    Writable, not read-only, and that is the opposite of what 'exclude' does.
+    The reason is what happens on a miss: a box that starts a session in some
+    directory it was not given writes a new project folder here, and under a
+    read-only cover that write FAILS and takes the session with it. Under the
+    tmpfs it succeeds and is forgotten when the container ends, while every
+    project the box was actually given keeps its history on the host.
+
+    Nothing is deleted and nothing moves. The host's tree is untouched; only
+    what the box can see of it changes.
+    """
+    args = []
+    for entry in getattr(provider, "BOX_HOME_PRIVATE", ()):
+        host = expand(entry)
+        if not os.path.isdir(host):
+            continue
+        args += ["--tmpfs", "%s:uid=%d,gid=%d,mode=0700,exec"
+                 % (host, os.getuid(), os.getgid())]
+        for target in projects:
+            # The key a harness files a session under: the working directory
+            # with the separators turned into dashes.
+            own = os.path.join(host, os.path.realpath(target).replace(os.sep, "-"))
+            # Made now when it is missing, so the first session in a new
+            # project is kept instead of living on the tmpfs and vanishing.
+            try:
+                os.makedirs(own, mode=0o700, exist_ok=True)
+            except OSError:
+                continue
+            args += _bind(own, own, "rw")
+    return args
+
+
 def _exclusions(profile, mounted, name):
     """Cover a subtree the box has no business reading, inside a path it mounts.
 

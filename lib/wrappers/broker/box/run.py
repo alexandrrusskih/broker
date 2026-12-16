@@ -13,7 +13,8 @@ from . import (browser, clones, environ, extras, harness, hc, herdr, http_mcp, m
                nested,
                report, shim)
 from .mcp import HOST_GATEWAY
-from .paths import USUAL_BINS, _bind, _mount, _paths, expand, home_dir, which
+from .paths import (USUAL_BINS, _bind, _empty_dir, _mount, _paths, expand, home_dir,
+                    which)
 
 
 def _must_exist(name, host):
@@ -203,6 +204,9 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
     # Where work happens: the paths as the box sees them.
     projects = [target for _, target in writable]
 
+    # Last, so every path it covers is already mounted under it.
+    cmd += _exclusions(profile, projects + [t for _, t in _paths(profile, "ro")], name)
+
     # Start where you started, when that is inside the box; otherwise in the
     # first writable project, so a bare `claude --box work` lands somewhere real.
     # The physical path, not the one you typed. Tools that key work off the
@@ -346,6 +350,37 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
 # storm; a memory ceiling does something different - it turns a box that needs
 # more into a box that is killed, and a build that would have finished slowly
 # does not finish at all. That is the owner's call per box, not a default.
+def _exclusions(profile, mounted, name):
+    """Cover a subtree the box has no business reading, inside a path it mounts.
+
+    Docker holds one host handle per file and directory a container touches
+    inside a bind mount, and does not give them back while the container lives.
+    On 15 December that filled the system file table on finik and panicked the
+    kernel: 126560 of the virtual machine's handles stood under ONE subtree,
+    .medulla/tester/jobs, spread over 398 job directories. The agents holding
+    them never run the tester and had no use for a single one of those files.
+
+    A bind of a parent does not open anything by itself - it maps a path. The
+    handles appear when something inside reads a file through that map. So an
+    empty directory over the subtree removes the only road to it.
+
+    Covering a path the box does not mount does NOTHING, and silence there is
+    the dangerous answer: the owner reads the profile, believes the subtree is
+    closed, and it is open. So it is said out loud.
+    """
+    args = []
+    inside = [os.path.realpath(target) for target in mounted]
+    for entry in profile.get("exclude") or []:
+        target = os.path.abspath(expand(entry))
+        real = os.path.realpath(target)
+        if not any(real == p or real.startswith(p + os.sep) for p in inside):
+            warn("box %s excludes %s, which it does not mount: nothing is covered"
+                 % (name, target))
+            continue
+        args += _bind(_empty_dir(), target, "ro")
+    return args
+
+
 LIMITS = (("pids", "--pids-limit", "512"),
           ("cpus", "--cpus", None),
           ("memory", "--memory", None))

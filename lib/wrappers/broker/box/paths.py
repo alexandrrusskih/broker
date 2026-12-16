@@ -200,6 +200,20 @@ def _mount(host, mode="rw", target=None):
     return args
 
 
+def _empty_dir():
+    """A directory to cover a subtree with, so the box cannot walk into one.
+
+    The twin of _empty_file, for a path that has to stay a directory. Read-only
+    on purpose: a tool that writes under a covered path then fails loudly with
+    EROFS and names the path, while a tmpfs would take the write, answer yes,
+    and lose it when the container ends. A person reading an error finds the
+    cause; a person reading nothing does not.
+    """
+    blank = os.path.join(config.CACHE_DIR, "box-empty-dir")
+    os.makedirs(blank, mode=0o555, exist_ok=True)
+    return blank
+
+
 def _empty_file():
     """A file to cover a credentials path with, so the box cannot read one."""
     blank = os.path.join(config.CACHE_DIR, "box-empty")

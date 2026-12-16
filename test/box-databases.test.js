@@ -171,7 +171,7 @@ print(json.dumps({
   assert.ok(got.plain.endsWith("/.cache/box/state"), "paths without the placeholder are untouched");
 });
 
-test("agents with no pane get their own databases, not the workspace's one set", async (t) => {
+test("a pane keeps its own key, and without one the workspace key is used", async (t) => {
   // Measured on finik, 15 December: seven codex processes, each its own process
   // group and not one with a pane, all keyed to the same workspace and so to
   // ONE database set. Seven writers on a 26.9 GB SQLite file, which is what one
@@ -201,15 +201,46 @@ print(json.dumps({
 }))
 `);
   const got = JSON.parse(out);
-  // The workspace key is not empty, which is exactly why the fallback by
-  // process group never ran and every agent landed on one set.
+  // Every case lands on the workspace key, pane or no pane. That is the thing
+  // this test used to forbid, and it is back on purpose.
   assert.ok(got.paneless_window, "a workspace alone still answers window_key");
-  assert.equal(got.paneless_db, got.group, "without a pane the set is keyed by the process group");
-  assert.notEqual(got.paneless_db, got.paneless_window, "and not by the workspace");
-  // A pane is what a person means by "this window", so it keeps its own key:
-  // the same pane gets the same set when they start there again.
+  assert.equal(got.paneless_db, got.paneless_window,
+               "without a pane the set is keyed by the workspace");
+  assert.notEqual(got.paneless_db, got.group,
+               "NOT by the process group: that cost 2.6 GiB a process, measured");
   assert.equal(got.pane_db, got.pane_window, "a pane keeps the window key, hash and all");
-  assert.notEqual(got.pane_db, got.group, "a pane is not the process group");
+});
+
+// The hazard the workspace key leaves, written down so nobody has to measure it
+// twice. Seven paneless codex processes on finik, 15 December, every one in its
+// own process group and none with a pane, all resolved to ONE key and so to one
+// set - seven writers on a 26.9 GB SQLite file.
+//
+// Keying by process group fixed that and cost more than it saved: one clone of
+// the window's databases per process, and a clone is free only until something
+// writes. Measured on finik with it live, 08:31 to 08:50 on 16 December: 33
+// sets became 53 and the volume went from 667 GiB used to 701, about 2.6 GiB a
+// set. The remaining 199 GiB would have gone in under two hours, and a full
+// disk corrupts every live set at once.
+//
+// So the real fix is a set that is cheap to own, not one copy per process. Until
+// then this test records what is wrong rather than pretending it is right.
+test("paneless processes share one set, which is the known hazard, not a feature", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os
+from broker.box import paths
+from broker.providers import codex_db
+os.environ["HERDR_WORKSPACE_ID"] = "w1"
+os.environ.pop("HERDR_PANE_ID", None)
+print(json.dumps({
+    "first": codex_db._db_key(),
+    "group": "pgid-%d" % os.getpgrp(),
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.notEqual(got.first, got.group,
+                  "the set is not separated per process, and the cost of doing so is why");
 });
 
 test("a file the harness will not open through a link gets a second name instead", async (t) => {

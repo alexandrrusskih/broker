@@ -104,9 +104,25 @@ def _db_key():
     """
     from ..box.paths import window_key
 
-    if os.environ.get("HERDR_PANE_ID"):
-        return window_key()
-    return "pgid-%d" % os.getpgrp()
+    # REVERTED 16 December, 09:00, after measuring what it cost.
+    #
+    # The separation below was right about the hazard and wrong about the
+    # price. Giving every paneless process its own set meant cloning the
+    # window's databases per process, and one of those databases is 27 GB. A
+    # clone is free only until something writes: codex opens them, SQLite
+    # rewrites pages, and the sharing breaks block by block. Measured on finik
+    # between 08:31 and 08:50, with the change live: 33 sets to 53, and the data
+    # volume from 667 GiB used to 701, about 2.6 GiB for every set created. At
+    # that rate the remaining 199 GiB were gone in under two hours, and a full
+    # disk corrupts every live set at once - which is worse than the thing the
+    # separation was protecting against, and certain rather than latent.
+    #
+    # So the workspace key is back for every case. The hazard it leaves is real
+    # and months old: several paneless codex processes share one set and write
+    # it together. It is recorded in the test that still names it. The fix has
+    # to be a set that is CHEAP to own - seeded by reference, or not holding a
+    # 27 GB file at all - and not one copy of everything per process.
+    return window_key()
 
 
 def _device(path):

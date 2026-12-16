@@ -1,6 +1,8 @@
 """Handing control to the real harness binary."""
 
 import os
+import shlex
+import stat
 import subprocess
 import sys
 
@@ -21,6 +23,72 @@ SHIM_MARK = "broker shim"
 # subprocess (280 of them in one observed panel run). Nested calls skip straight
 # to the binary — the profile and the environment they inherit are already set.
 ACTIVE_ENV = "BROKER_ACTIVE"
+
+
+PREFIX_ENV = "BROKER_SANDBOX_PREFIX"
+
+
+def _sandbox_prefix():
+    """An optional guard to run the harness UNDER, or () when there is none.
+
+    Off unless BROKER_SANDBOX_PREFIX is set, so every machine that does not ask
+    for this behaves exactly as before.
+
+    What it is for: the harness has no isolation on the host. Its credentials
+    reach it in the environment, which execv carries across, so a guard can be
+    placed in front of it without the token ever touching argv, a file or a log.
+    The broker runs `<guard> <real harness> <args>` instead of `<real harness>
+    <args>`, and nothing else changes.
+
+    FAIL CLOSED. Every refusal below ends the run. A guard that was asked for
+    and cannot be trusted must never become a run WITHOUT a guard: that would
+    turn a confinement failure into a silent unconfined agent holding the
+    owner's credentials. finik/pm set that condition and it is the whole point.
+
+    What this CANNOT check, stated plainly because it matters: the broker does
+    not know which paths the guard will make writable, so it cannot tell that
+    the guard itself sits outside them. A guard inside a tree the sandboxed
+    agent can write is a guard the agent can replace. Keeping it out of those
+    paths is the caller's duty, and no check here enforces it.
+    """
+    asked = os.environ.get(PREFIX_ENV)
+    if not asked:
+        return ()
+    parts = shlex.split(asked)
+    if not parts:
+        die("%s is set but empty, and a run was not started without it" % PREFIX_ENV)
+    guard = parts[0]
+    if not os.path.isabs(guard):
+        die("%s must give an absolute path, got %r" % (PREFIX_ENV, guard))
+    guard = os.path.realpath(guard)
+    if not os.path.isfile(guard):
+        die("%s names %s, which is not a file" % (PREFIX_ENV, guard))
+    if not os.access(guard, os.X_OK):
+        die("%s names %s, which is not executable" % (PREFIX_ENV, guard))
+    try:
+        mode = os.stat(guard).st_mode
+    except OSError as exc:
+        die("cannot read %s: %s" % (guard, exc))
+    if mode & (stat.S_IWGRP | stat.S_IWOTH):
+        die("%s names %s, which others may write: it could be swapped under us"
+            % (PREFIX_ENV, guard))
+    return tuple([guard] + parts[1:])
+
+
+def _launch_argv(prefix, target, name, argv):
+    """What to execute and the argument list, with or without a guard.
+
+    A function, not four lines inside the exec, so that it can be TESTED by
+    calling it. agntbus/pm had to point out twice that reading a source file
+    for an expected substring proves the text and not the behaviour.
+
+    With a guard the harness is named by its RESOLVED path, so the guard never
+    repeats the search and cannot land on a different binary than the one the
+    broker picked.
+    """
+    if prefix:
+        return prefix[0], list(prefix) + [target] + list(argv)
+    return target, [name] + list(argv)
 
 
 def real_bin(provider):
@@ -188,8 +256,9 @@ def exec_harness(cfg, provider, account, auth, argv, extra_env=None, in_box=None
     # in an agent's own terminal answered "Not logged in".
     if getattr(provider, "PATH_SHIELD", True):
         os.environ["PATH"] = _path_without_shim(provider, target)
+    program, line = _launch_argv(_sandbox_prefix(), target, provider.BIN, argv)
     try:
-        os.execv(target, [provider.BIN] + argv)
+        os.execv(program, line)
     except OSError as exc:
         die("cannot run %s: %s" % (target, exc))
 

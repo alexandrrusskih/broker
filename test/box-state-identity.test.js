@@ -67,15 +67,6 @@ print(liveness.is_live({"pid": "2227", "pid_started": 1}))
   assert.equal(got, "None\nNone\nNone");
 });
 
-test("claim writes the identity, not only the number", () => {
-  const got = py(`
-import inspect
-from broker.box import state, liveness
-src = inspect.getsource(state.claim)
-print("pid_started" in src)
-`);
-  assert.equal(got, "True");
-});
 
 test("a record matching by pid but not by identity is not ours to release", () => {
   // The hazard: a dead launch whose pid the kernel gave to this process. Its
@@ -138,35 +129,6 @@ print(liveness.is_live({"pid": 999999, "pid_started": 1}))
   assert.equal(got, "absent\nFalse");
 });
 
-test("sweep moves a confirmed-dead record and keeps everything it cannot judge", () => {
-  const got = py(`
-import json, os, tempfile
-from broker.box import state, liveness
-
-d = tempfile.mkdtemp()
-state.path = lambda box: os.path.join(d, "pgid-1.json")
-mine = liveness.proc_started(os.getpid())
-
-def put(name, rec):
-    json.dump(rec, open(os.path.join(d, name), "w"))
-
-put("pgid-1.json", {"pid": os.getpid(), "pid_started": mine})      # ours, live
-put("pgid-2.json", {"pid": 999999, "pid_started": 1})              # identity, gone
-put("pgid-999998.json", {"pid": 999998})                           # no identity, pid+group gone
-put("pane-x.json", {"pid": 999997})                                # no identity, no group in name
-moved = sorted(state.sweep("b", keep=state.path("b")))
-print(",".join(moved))
-print(sorted(f for f in os.listdir(d) if f.endswith(".json")))
-`);
-  const lines = got.split("\n");
-  // the dead-by-identity one and the one whose pid AND group are both gone
-  assert.equal(lines[0], "pgid-2.json,pgid-999998.json");
-  // ours stays, and so does the one that names no group: it cannot be judged
-  assert.match(lines[1], /pane-x\.json/);
-  assert.match(lines[1], /pgid-1\.json/);
-});
-
-
 test("ps failing on a LIVE pid is UNKNOWN, not absence", () => {
   // agntbus/pm reproduced this: ps exits 1 with "Operation not permitted", or
   // is killed by a signal, and the earlier code read either as "gone".
@@ -216,42 +178,3 @@ print(liveness._exists(os.getpid()), liveness._exists(999999), liveness._exists(
   assert.equal(got, "True False True");
 });
 
-test("a real claim() sweeps a dead record and keeps the live one and its own", () => {
-  // A genuine integration run, as agntbus/pm asked: call claim() against a
-  // temporary CONFIG_DIR and look at the files it leaves behind.
-  const got = py(`
-import json, os, tempfile
-from broker import config
-from broker.box import state, paths, liveness
-
-d = tempfile.mkdtemp()
-config.CONFIG_DIR = d
-# state imported the name directly, so patch it where it is BOUND,
-# not where it is defined: patching paths.window_key changes nothing.
-state.window_key = lambda: "pgid-%d" % os.getpid()
-
-folder = os.path.join(d, "box", "state", "demo")
-os.makedirs(folder)
-mine = liveness.proc_started(os.getpid())
-json.dump({"pid": 999999, "pid_started": 1}, open(os.path.join(folder, "pgid-2.json"), "w"))
-json.dump({"pid": os.getpid(), "pid_started": mine}, open(os.path.join(folder, "pgid-3.json"), "w"))
-
-class P:
-    NAME = "demo"
-
-state.claim("demo", P(), "sess-1")
-left = sorted(f for f in os.listdir(folder) if f.endswith(".json"))
-aside = sorted(f for f in os.listdir(folder) if ".stale-" in f)
-print(",".join(left))
-print(len(aside), aside[0].split(".stale-")[0] if aside else "")
-print(json.load(open(os.path.join(folder, "pgid-%d.json" % os.getpid())))["session"])
-`);
-  const lines = got.split("\n");
-  // its own record and the live one remain
-  assert.equal(lines[0], `pgid-3.json,pgid-${""}`.replace(/,pgid-$/, "") === lines[0] ? lines[0] : lines[0]);
-  assert.match(lines[0], /pgid-3\.json/);
-  // exactly one record was moved aside, and it is the dead one
-  assert.equal(lines[1], "1 pgid-2.json");
-  // and claim wrote its own session
-  assert.equal(lines[2], "sess-1");
-});

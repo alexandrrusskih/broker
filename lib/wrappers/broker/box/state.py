@@ -28,7 +28,8 @@ import time
 
 from .. import config
 from ..out import warn
-from .liveness import is_dead, is_live, proc_started  # noqa: F401
+from .liveness import is_live, proc_started  # noqa: F401
+from .state_clean import locked, sweep, sweep_locked  # noqa: F401
 from .paths import window_key
 
 
@@ -48,37 +49,6 @@ def path(box):
     return os.path.join(root(), safe, window_key() + ".json")
 
 
-def sweep(box, keep=None):
-    """Take this box's confirmed-dead records out of routing. Returns the names.
-
-    Reversible on purpose: a record is renamed, never deleted, so a wrong call
-    is undone with mv. Called from claim(), which is the one moment a launcher
-    knows its own line is the live one, so the sweep cannot remove what it just
-    wrote.
-    """
-    import glob as globmodule
-
-    moved = []
-    own = os.path.realpath(keep) if keep else None
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    for found in sorted(globmodule.glob(os.path.join(os.path.dirname(path(box)), "*.json"))):
-        if own and os.path.realpath(found) == own:
-            continue
-        try:
-            with open(found, encoding="utf-8") as handle:
-                entry = json.load(handle)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(entry, dict) or not is_dead(entry, os.path.basename(found)):
-            continue
-        try:
-            os.rename(found, "%s.stale-%s" % (found, stamp))
-            moved.append(os.path.basename(found))
-        except OSError:
-            continue
-    return moved
-
-
 def claim(box, provider, session, env=None, workdir=None):
     """Write it down before the container starts.
 
@@ -86,6 +56,15 @@ def claim(box, provider, session, env=None, workdir=None):
     are what resolve() needs to find the session file it makes for itself.
     """
     home_env = getattr(provider, "HOME_ENV", None)
+    # The write and the sweep are ONE change, held under one lock. Apart, a
+    # parallel launcher can replace a record between the moment this sweep
+    # judges it dead and the moment it renames it, and the rename then takes a
+    # LIVE record out of routing.
+    with locked(path(box)):
+        _claim_locked(box, provider, session, env, workdir, home_env)
+
+
+def _claim_locked(box, provider, session, env, workdir, home_env):
     try:
         config.write_json(path(box), {
             "box": box,
@@ -110,7 +89,7 @@ def claim(box, provider, session, env=None, workdir=None):
     # record left by a launcher that died without releasing is taken out of
     # routing before anything reads the pair and calls the chat ambiguous.
     try:
-        sweep(box, keep=path(box))
+        sweep_locked(path(box), keep=path(box))
     except OSError as exc:
         warn("could not clear state left by earlier boxes (%s)" % exc)
 

@@ -29,7 +29,7 @@ import time
 from .. import config
 from ..out import warn
 from .liveness import is_live, proc_started  # noqa: F401
-from .state_clean import locked, sweep, sweep_locked  # noqa: F401
+from .state_clean import Unlocked, locked, sweep, sweep_locked  # noqa: F401
 from .paths import window_key
 
 
@@ -49,22 +49,57 @@ def path(box):
     return os.path.join(root(), safe, window_key() + ".json")
 
 
+# Every change to this state goes through here. There are exactly four places
+# that write, rename or delete a record - claim, set_session, release and the
+# sweep - and all four must hold the same lock for the WHOLE read-check-write,
+# not merely for the write.
+#
+# agntbus/pm found three ways past the first attempt: claim took the lock but
+# ignored whether it got it, and set_session and release never took it at all.
+# They reproduced each one. My statement that "nobody else can write in the
+# interval" was simply false for three of the four paths.
+#
+# So the lock now raises, and this decorator is the only way in. A path that
+# forgets it does not quietly run unserialised - it does not compile into the
+# contract at all, because the mutation lives in a function that takes the lock
+# as its first act.
+def _under_lock(what, on_fail=None):
+    """Run fn under this box's lock, or change NOTHING and say so.
+
+    on_fail is what the caller gets when the lock cannot be taken, and it must
+    MATCH the shape the function normally returns. set_session answers with a
+    (taken, why) pair and box/watch.py unpacks it, so handing back a bare None
+    there would turn a refused lock into a TypeError deep in the watcher.
+    """
+
+    def wrap(fn):
+        def inner(box, *args, **kwargs):
+            try:
+                with locked(path(box)):
+                    return fn(box, *args, **kwargs)
+            except Unlocked as exc:
+                warn("could not take the state lock, so %s was not done (%s)"
+                     % (what, exc))
+                return on_fail
+        inner.__name__ = fn.__name__
+        inner.__doc__ = fn.__doc__
+        return inner
+
+    return wrap
+
+
 def claim(box, provider, session, env=None, workdir=None):
     """Write it down before the container starts.
 
     cwd and config_home are here for the harness that is NOT told its id: they
     are what resolve() needs to find the session file it makes for itself.
     """
+    return _claim(box, provider, session, env, workdir)
+
+
+@_under_lock("noting which pane this box belongs to")
+def _claim(box, provider, session, env, workdir):
     home_env = getattr(provider, "HOME_ENV", None)
-    # The write and the sweep are ONE change, held under one lock. Apart, a
-    # parallel launcher can replace a record between the moment this sweep
-    # judges it dead and the moment it renames it, and the rename then takes a
-    # LIVE record out of routing.
-    with locked(path(box)):
-        _claim_locked(box, provider, session, env, workdir, home_env)
-
-
-def _claim_locked(box, provider, session, env, workdir, home_env):
     try:
         config.write_json(path(box), {
             "box": box,
@@ -169,6 +204,8 @@ def _own(box):
     return entry
 
 
+@_under_lock("recording the chat in this box",
+            on_fail=(False, "could not take the state lock"))
 def set_session(box, session):
     """Record the chat that is in this box now. (True, "") or (False, why).
 
@@ -187,6 +224,7 @@ def set_session(box, session):
     return True, ""
 
 
+@_under_lock("clearing this box's line")
 def release(box):
     """It goes when the box does: a stale line names a chat that has ended."""
     if _own(box) is None:

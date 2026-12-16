@@ -14,6 +14,17 @@ import time
 
 from .liveness import is_dead
 
+class Unlocked(Exception):
+    """The lock could not be taken, so nothing may be changed.
+
+    An exception and not a False, because a caller cannot forget to look at it.
+    The first version of this yielded a boolean, claim() used `with locked(...)`
+    without reading it, and a DIRECTORY named .lock was enough to make every
+    guarantee here silently untrue. agntbus/pm reproduced exactly that. A value
+    you may ignore is a guarantee you may lose.
+    """
+
+
 @contextlib.contextmanager
 def locked(own_path):
     """Hold this profile's state still while it is read and then changed.
@@ -37,22 +48,23 @@ def locked(own_path):
     try:
         os.makedirs(folder, exist_ok=True)
         handle = os.open(os.path.join(folder, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        # No lock, so do nothing that needs one. Skipping work is safe here;
-        # doing it unserialised is not.
-        yield False
-        return
+    except OSError as exc:
+        raise Unlocked(str(exc))
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)
-        yield True
+    except OSError as exc:
+        os.close(handle)
+        raise Unlocked(str(exc))
+    try:
+        yield
     finally:
         os.close(handle)
 
 
 def sweep(own_path, keep=None):
     """Public entry: take the lock, then do the work."""
-    with locked(own_path) as held:
-        return sweep_locked(own_path, keep) if held else []
+    with locked(own_path):
+        return sweep_locked(own_path, keep)
 
 
 def sweep_locked(own_path, keep=None):

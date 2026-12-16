@@ -72,6 +72,28 @@ def _sandbox_prefix():
     if mode & (stat.S_IWGRP | stat.S_IWOTH):
         die("%s names %s, which others may write: it could be swapped under us"
             % (PREFIX_ENV, guard))
+    # The chain is longer than one program. finik/crew's real one is
+    # guard -> wrapper -> sandbox-exec -> harness, so the wrapper arrives as one
+    # of the guard's OWN arguments, and the check above never saw it. Every
+    # program in the chain is trusted, so check every one that can be found.
+    #
+    # Only regular FILES, and this is the reason: a writable DIRECTORY is
+    # normal here - laneTmp is passed as an argument and the run writes to it.
+    # Refusing that would refuse the correct configuration.
+    #
+    # A guess all the same, and stated as one: the broker cannot tell an option
+    # from a path, so it checks what looks like a path and lets the rest by.
+    for word in parts[1:]:
+        if not os.path.isabs(word) or not os.path.isfile(word):
+            continue
+        try:
+            other = os.stat(word).st_mode
+        except OSError:
+            continue
+        if other & (stat.S_IWGRP | stat.S_IWOTH):
+            die("%s passes %s, a file others may write: every program in the "
+                "chain is trusted, so none of them may be swappable"
+                % (PREFIX_ENV, word))
     return tuple([guard] + parts[1:])
 
 

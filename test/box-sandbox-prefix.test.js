@@ -80,3 +80,25 @@ print(run._launch_argv(("/g/guard", "--flag"), "/real/claude", "claude", ["-p", 
   // With a guard: the guard runs, and it is handed the RESOLVED path.
   assert.equal(lines[1], "('/g/guard', ['/g/guard', '--flag', '/real/claude', '-p', 'hi'])");
 });
+
+test("every program in the chain is checked, not only the first", () => {
+  // finik/crew's real chain is guard -> wrapper -> sandbox-exec -> harness, so
+  // the wrapper arrives as one of the GUARD's arguments. The first version
+  // checked prefix[0] alone and never looked at it.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chain-"));
+  const g = path.join(dir, "guard");
+  const w = path.join(dir, "wrapper");
+  const lane = path.join(dir, "lane");
+  fs.writeFileSync(g, "#!/bin/sh\n"); fs.chmodSync(g, 0o755);
+  fs.writeFileSync(w, "#!/bin/sh\n"); fs.chmodSync(w, 0o755);
+  fs.mkdirSync(lane); fs.chmodSync(lane, 0o777);
+
+  // A world-writable laneTmp is the CORRECT configuration: the run writes there.
+  assert.match(prefix(`${g} --opt -- ${w} ${lane}`).stdout, /^OK \(/);
+
+  // A world-writable wrapper is not: the agent could replace it.
+  fs.chmodSync(w, 0o757);
+  const out = prefix(`${g} --opt -- ${w} ${lane}`);
+  assert.match(out.stdout, /REFUSED/);
+  assert.match(out.stderr, /every program in the chain is trusted/);
+});

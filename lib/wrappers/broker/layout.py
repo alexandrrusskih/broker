@@ -181,8 +181,38 @@ def promote(provider, path):
     return moved
 
 
+def isolated(provider):
+    """True when this run brings its OWN profile and must not be linked back.
+
+    Two conditions together, and both matter:
+      a launch guard is in place (BROKER_SANDBOX_PREFIX), so the harness runs
+      confined and the canonical home is outside what it may reach;
+      the profile directory was named EXPLICITLY through the provider's own
+      variable, so it is this run's folder and not the account's shared one.
+
+    Why linking breaks such a run, measured by finik/crew and confirmed here:
+    the links point OUT of the confinement. A profile whose tmp, log, sessions
+    and config.toml lead to the canonical home gives the harness paths it cannot
+    open, and it stops at EPERM before it starts. Hard links are worse than
+    symlinks here: they are a second NAME for a file outside the run.
+
+    What is lost, said plainly: such a profile gets no config.toml, no skills,
+    no rules, no agents and no shared databases. The caller must bring its own.
+    That is the trade this mode exists for, not an oversight.
+    """
+    if not os.environ.get("BROKER_SANDBOX_PREFIX"):
+        return False
+    name = getattr(provider, "PROFILE_ENV", None) or getattr(provider, "HOME_ENV", None)
+    return bool(name and os.environ.get(name))
+
+
 def prepare(provider, path):
     """Lay out a profile the way this provider needs it."""
+    if isolated(provider):
+        # Its own folder, and nothing is linked back into it. Nothing is moved
+        # out of it either: promote() would carry this run's files into the
+        # shared home, where the next account would inherit them.
+        return None
     if getattr(provider, "MIRROR_HOME", False):
         return mirror(provider, path)
     # Fresh containers have no canonical home: do not rely on a host login or

@@ -345,12 +345,21 @@ def _sweep_dead_windows(base, own):
 
     for name in names:
         path = os.path.join(base, name)
-        # Old age takes anything, whatever its key. The group check below only
-        # ever reached "pgid-" directories, so a pane-keyed one was kept for
-        # ever against the chance that somebody comes back to that window — and
-        # they do come back, but not after a fortnight, while the databases are
-        # hundreds of megabytes each and one per window.
-        if path != own:
+        # Old age takes a "pgid-" set and NOTHING else.
+        #
+        # It used to take anything, which meant a pane-keyed set went at five
+        # days too. That is a window a person opened and may come back to, and
+        # its databases are the only copy of that window's history. Measured on
+        # finik, 16 December: the oldest pane-keyed set had not been written for
+        # 106 hours against a threshold of 120, so it was about fourteen hours
+        # from being removed while the pane it belongs to still existed.
+        #
+        # The reason the branch was written that way is still true: a pane-keyed
+        # set is otherwise kept for ever, one per window, each hundreds of
+        # megabytes. That is growth nobody bounds. But an unbounded directory is
+        # a disk to watch, and a deleted history is a thing that cannot be got
+        # back, so the two are not the same kind of problem.
+        if path != own and name.startswith("pgid-"):
             idle = untouched(path)
             if idle is not None and idle > SWEEP_OLD_S:
                 shutil.rmtree(path, ignore_errors=True)

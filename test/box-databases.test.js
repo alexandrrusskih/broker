@@ -315,3 +315,42 @@ print(json.dumps("pgid-%d" % dead))
   assert.ok(!left.includes(dead), "the dead old window is swept");
   assert.equal(left.length, 4, `the other four stay: ${left}`);
 });
+
+// The test above made its pane-keyed set one hour old and called it "never ours
+// to sweep". The threshold is five DAYS, so that assertion never ran against
+// the branch it described, and the branch took pane-keyed sets too. Measured on
+// finik, 16 December: the oldest pane-keyed set stood at 106 hours against 120,
+// about fourteen hours from being removed while its pane still existed.
+test("a pane's databases survive old age, however long nobody opened that window", async (t) => {
+  const base = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = ${JSON.stringify(base)}
+gone = subprocess.Popen(["sleep", "30"], start_new_session=True)
+dead = gone.pid
+gone.kill(); gone.wait()
+
+def make(name, age):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    f = os.path.join(path, "logs_2.sqlite")
+    open(f, "w").write("x")
+    then = time.time() - age
+    os.utime(f, (then, then)); os.utime(path, (then, then))
+
+old = codex_db.SWEEP_OLD_S + 86400     # a day past the age threshold
+make("714c2ed4", old)                  # pane-keyed and very old: MUST stay
+make("pgid-%d" % dead, old)            # dead group, same age: goes
+codex_db._sweep_dead_windows(base, os.path.join(base, "pgid-1"))
+print(json.dumps(sorted(os.listdir(base))))
+print(json.dumps(["714c2ed4", "pgid-%d" % dead, codex_db.SWEEP_OLD_S]))
+`);
+  const [left, [pane, deadSet, threshold]] = out.trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(threshold >= 86400, "the threshold is in days, so the ages above mean something");
+  assert.ok(left.includes(pane),
+            "a pane's history is the only copy of that window and is not swept by age");
+  assert.ok(!left.includes(deadSet),
+            "a set whose process group is gone still goes, so growth stays bounded");
+});

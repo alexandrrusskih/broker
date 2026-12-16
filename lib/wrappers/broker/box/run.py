@@ -149,7 +149,7 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
         "broker-box-%s" % re.sub(r"[^a-zA-Z0-9_.-]", "-", name).lower()
         if profile.get("dockerfile") else "broker-box")
 
-    cmd = [binary, "run", "--rm", "--init"]
+    cmd = [binary, "run", "--rm", "--init"] + _limits(profile)
     if sys.stdin.isatty() and sys.stdout.isatty():
         cmd.append("-it")
     cmd += nested.flags(name, profile, binary)
@@ -324,6 +324,49 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
 
     cmd += argv
     return cmd
+
+
+# What one box may take of the machine. Keyed by the docker flag so a profile
+# reads the way the runtime does, and so a value the owner writes by hand needs
+# no translation here.
+#
+# Only "pids" has a default. On 15 December finik died of ENFILE: the system
+# file table filled, page-ins began to fail, three processes took SIGBUS on
+# their own memory and the third was launchd, so the kernel panicked. Measured
+# the morning after: fourteen box containers, every one of them with
+# nanocpus=0, mem=0 and no pid limit, holding 600 processes between them with
+# nothing above. The broker set no limit anywhere - a grep for --cpus,
+# --memory, --pids-limit and --ulimit over the whole box path matched nothing.
+#
+# 512 is five times the busiest box measured that morning (100 processes), so
+# it cannot bite work that behaves, and it turns "the machine dies" into "one
+# box stops". Agreed with finik/pm, 16 December.
+#
+# cpus and memory stay OFF unless a profile asks. A pid ceiling stops a fork
+# storm; a memory ceiling does something different - it turns a box that needs
+# more into a box that is killed, and a build that would have finished slowly
+# does not finish at all. That is the owner's call per box, not a default.
+LIMITS = (("pids", "--pids-limit", "512"),
+          ("cpus", "--cpus", None),
+          ("memory", "--memory", None))
+
+
+def _limits(profile):
+    """The resource flags for this box, from the profile and the defaults."""
+    asked = profile.get("limits")
+    if asked is None:
+        asked = {}
+    if not isinstance(asked, dict):
+        warn("limits for this box is not a table, so none are set")
+        return []
+    args = []
+    for key, flag, fallback in LIMITS:
+        value = asked.get(key, fallback)
+        # false turns a default off. A box the owner wants uncapped says so.
+        if value is False or value is None or value == "":
+            continue
+        args += [flag, str(value)]
+    return args
 
 
 def _harness(provider, profile, env, name, remote, mounted, projects, claimed, inherited,

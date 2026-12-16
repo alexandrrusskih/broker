@@ -47,37 +47,67 @@ def path(box):
     return os.path.join(root(), safe, window_key() + ".json")
 
 
+ABSENT = "absent"    # the OS says there is no such process
+UNKNOWN = "unknown"  # the OS could not be asked, or did not answer plainly
+
+
 def _proc_started(pid):
-    """When the OS says this process began, or None if it cannot be read.
+    """When the OS says this process began: seconds, ABSENT, or UNKNOWN.
 
     A pid is a number the kernel hands out again. "Is pid 2227 alive" is
-    therefore not a question about a session: on 16 December the state held a
-    record from 14 December whose group was long gone, and a reused number
-    would have made that record look alive.
+    therefore not a question about a session: a record from 14 December whose
+    launcher is long gone matches by number as soon as something else takes it.
 
-    A window of tolerance does not fix this. agntbus/pm put it exactly: a five
-    minute allowance does not protect against a number reused inside five
-    minutes, and under load macOS recycles them far faster than that. So this
-    is not a time comparison at all. It is an identity: the start time written
-    when the record was made must be the SAME start time the OS reports now.
-    One second of difference means a different process wearing the number.
+    A window of tolerance does not fix that. agntbus/pm put it exactly: five
+    minutes of allowance does not protect against a number reused inside five
+    minutes, and under load macOS recycles them far faster. So the check is an
+    identity, not a time comparison.
 
-    ps is used because the reader of a record checks other processes the same
-    way, and one method for both sides cannot disagree with itself.
+    The three answers are not two. The first version of this returned None both
+    when ps said the process was gone and when ps could not be run at all, and
+    is_live() then called a LIVE process dead because of a timeout. agntbus/pm
+    found that as a P1. A failure to look is not a finding.
     """
     import subprocess
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return UNKNOWN
     text = out.stdout.strip()
     if not text:
-        return None
+        # ps prints nothing and exits non-zero for a pid that is not there.
+        # Nothing with an exit of zero is not an answer this understands.
+        return ABSENT if out.returncode != 0 else UNKNOWN
     try:
         return int(time.mktime(time.strptime(text)))
     except ValueError:
+        return UNKNOWN
+
+
+def group_gone(pgid):
+    """True only when the OS confirms the group is empty. None if it cannot say.
+
+    Used for records written before pid_started existed: they carry nothing to
+    identify a process with, so they can never be judged by identity. But a
+    launcher whose pid AND whose process group are both confirmed absent is
+    gone whatever the record says, and that is a finding, not a guess.
+    """
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "pgid="],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
         return None
+    if out.returncode != 0:
+        return None
+    for line in out.stdout.split():
+        try:
+            if int(line) == pgid:
+                return False
+        except ValueError:
+            continue
+    return True
 
 
 def is_live(entry):
@@ -96,9 +126,91 @@ def is_live(entry):
     if not isinstance(was, int):
         return None
     now = _proc_started(pid)
-    if now is None:
+    if now == ABSENT:
         return False
+    if now == UNKNOWN:
+        return None
     return now == was
+
+
+def _pgid_of(filename):
+    """The process group a record's own name carries, or None.
+
+    The name is the window key, which is the pane when there is one and the
+    process group otherwise. Only the second form names a group.
+    """
+    stem = filename[:-len(".json")] if filename.endswith(".json") else filename
+    if not stem.startswith("pgid-"):
+        return None
+    try:
+        return int(stem[len("pgid-"):])
+    except ValueError:
+        return None
+
+
+def _is_dead(entry, filename):
+    """True only for a launcher the OS CONFIRMS is gone. Never a guess.
+
+    Two ways to be sure, and no third:
+      - the record carries an identity and it no longer matches a live pid;
+      - the record carries no identity, and the pid AND the process group it
+        names are both confirmed absent.
+
+    The second case exists because records written before pid_started cannot be
+    judged by identity and would otherwise sit in routing for ever, coming back
+    as a duplicate at the next resume. agntbus/pm asked for exactly this, with
+    the condition that it rest on confirmed absence and never on age.
+
+    Anything the OS could not answer leaves this False. A failure to look is
+    not a finding, and a live session taken out of routing loses the very wake
+    this repairs.
+    """
+    verdict = is_live(entry)
+    if verdict is False:
+        return True
+    if verdict is not None:
+        return False
+    pid = entry.get("pid")
+    if not isinstance(pid, int) or _proc_started(pid) != ABSENT:
+        return False
+    pgid = _pgid_of(filename)
+    if pgid is None:
+        return False
+    return group_gone(pgid) is True
+
+
+def sweep(box, keep=None):
+    """Take this box's confirmed-dead records out of routing. Returns the names.
+
+    Reversible on purpose: a record is renamed, never deleted, so a wrong call
+    is undone with mv. Called at claim(), which is the moment a launcher knows
+    its own line is the live one, so the sweep has something to compare against
+    and cannot remove the record it just wrote.
+    """
+    import glob as globmodule
+
+    moved = []
+    own = os.path.realpath(keep) if keep else None
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    folder = os.path.dirname(path(box))
+    for found in sorted(globmodule.glob(os.path.join(folder, "*.json"))):
+        if own and os.path.realpath(found) == own:
+            continue
+        try:
+            with open(found, encoding="utf-8") as handle:
+                entry = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if not _is_dead(entry, os.path.basename(found)):
+            continue
+        try:
+            os.rename(found, "%s.stale-%s" % (found, stamp))
+            moved.append(os.path.basename(found))
+        except OSError:
+            continue
+    return moved
 
 
 def claim(box, provider, session, env=None, workdir=None):
@@ -127,6 +239,14 @@ def claim(box, provider, session, env=None, workdir=None):
         }, prefix=".state-")
     except OSError as exc:
         warn("could not note which pane this box belongs to (%s)" % exc)
+        return
+    # Now, and not before: our own line exists, so it cannot be swept, and a
+    # record left by a launcher that died without releasing is taken out of
+    # routing before anything reads the pair and calls the chat ambiguous.
+    try:
+        sweep(box, keep=path(box))
+    except OSError as exc:
+        warn("could not clear state left by earlier boxes (%s)" % exc)
 
 
 def live():
@@ -193,8 +313,14 @@ def _own(box):
     # running box from ever releasing its own line. A leaked record is a
     # smaller fault than a box that cannot clean up after itself.
     was = entry.get("pid_started")
-    if isinstance(was, int) and was != _proc_started(os.getpid()):
-        return None
+    if isinstance(was, int):
+        mine = _proc_started(os.getpid())
+        # Only a readable, different identity disowns the record. If the OS
+        # cannot be asked about THIS process, which is plainly running, that is
+        # a glitch and not evidence: fall back to the number, so a live box can
+        # still release its own line.
+        if isinstance(mine, int) and was != mine:
+            return None
     return entry
 
 

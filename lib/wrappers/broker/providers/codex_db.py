@@ -156,11 +156,34 @@ def _warn_if_other_volume(base, canonical):
          % (base, canonical))
 
 
+class _Provider:
+    """Just enough of a provider for layout.isolated() to judge this run.
+
+    harness_env is handed the variable name, not the provider, so this carries
+    it across rather than changing a signature that four call sites share.
+    """
+
+    def __init__(self, home_env):
+        self.HOME_ENV = home_env
+        self.PROFILE_ENV = None
+
+
 def harness_env(env, canonical, home_env):
     """Point this window's harness at its own databases."""
     # The stale links go whatever else happens here: they are what stops a box
     # from starting at all.
     _unlink_shared_databases(env.get(home_env), canonical)
+    # A confined run with its OWN profile shares nothing and seeds nothing. The
+    # layout skip alone does not cover this: the sharing and the seed below are
+    # reached from here, not from layout.prepare, and both work AGAINST the
+    # canonical home - which is exactly what the confinement closes.
+    #
+    # The unlink above still runs, and must: it takes out links into the
+    # canonical home, which is what a confined run needs gone. It is the one
+    # thing here that helps such a run instead of reaching out of it.
+    from ..layout import isolated
+    if isolated(_Provider(home_env)):
+        return
     # Not forced: someone who set it meant it.
     if env.get(SQLITE_ENV):
         _share_threads(env[SQLITE_ENV], canonical)

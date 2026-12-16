@@ -171,6 +171,47 @@ print(json.dumps({
   assert.ok(got.plain.endsWith("/.cache/box/state"), "paths without the placeholder are untouched");
 });
 
+test("agents with no pane get their own databases, not the workspace's one set", async (t) => {
+  // Measured on finik, 15 December: seven codex processes, each its own process
+  // group and not one with a pane, all keyed to the same workspace and so to
+  // ONE database set. Seven writers on a 26.9 GB SQLite file, which is what one
+  // set per window exists to prevent.
+  const out = engine(`
+import json, os
+from broker.box import paths
+from broker.providers import codex_db
+
+os.environ.pop("HERDR_PANE_ID", None)
+os.environ["HERDR_WORKSPACE_ID"] = "wM"
+paneless_window = paths.window_key()
+paneless_db = codex_db._db_key()
+
+os.environ["HERDR_PANE_ID"] = "wM:p8"
+pane_window = paths.window_key()
+pane_db = codex_db._db_key()
+
+os.environ.pop("HERDR_PANE_ID", None)
+os.environ.pop("HERDR_WORKSPACE_ID", None)
+print(json.dumps({
+    "paneless_window": paneless_window,
+    "paneless_db": paneless_db,
+    "pane_window": pane_window,
+    "pane_db": pane_db,
+    "group": "pgid-%d" % os.getpgrp(),
+}))
+`);
+  const got = JSON.parse(out);
+  // The workspace key is not empty, which is exactly why the fallback by
+  // process group never ran and every agent landed on one set.
+  assert.ok(got.paneless_window, "a workspace alone still answers window_key");
+  assert.equal(got.paneless_db, got.group, "without a pane the set is keyed by the process group");
+  assert.notEqual(got.paneless_db, got.paneless_window, "and not by the workspace");
+  // A pane is what a person means by "this window", so it keeps its own key:
+  // the same pane gets the same set when they start there again.
+  assert.equal(got.pane_db, got.pane_window, "a pane keeps the window key, hash and all");
+  assert.notEqual(got.pane_db, got.group, "a pane is not the process group");
+});
+
 test("a file the harness will not open through a link gets a second name instead", async (t) => {
   const dir = await temp(t);
   const canonical = path.join(dir, ".codex");

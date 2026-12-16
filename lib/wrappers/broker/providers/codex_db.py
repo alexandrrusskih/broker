@@ -82,6 +82,33 @@ SQLITE_ENV = "CODEX_SQLITE_HOME"
 SQLITE_BASE = os.path.expanduser("~/.cache/broker-box/codex-db")
 
 
+def _db_key():
+    """What tells one DATABASE SET from another.
+
+    Not window_key(). That key also names listeners, shim records and http-mcp
+    state, where a workspace-wide identity is RIGHT: one listener serves the
+    whole workspace, and splitting it per process would raise a listener per
+    agent. A database set is the opposite thing. This harness cannot share one,
+    so the key has to separate every process that could open it.
+
+    Measured on finik, 15 December: seven codex processes, each its own process
+    group and not one of them with a pane, all resolved to the same
+    workspace-level key and so to ONE set. Seven writers on a 26.9 GB SQLite
+    file, which is the exact thing one set per window exists to prevent.
+
+    The pane keeps its own key, hash and all: a person runs one codex in a pane,
+    and the set has to be the same one when they start it again there. Without a
+    pane the process group is the closest thing to a window, and it has a second
+    property this needs - a "pgid-" set is reaped when its group is gone, while
+    a pane-keyed one is kept.
+    """
+    from ..box.paths import window_key
+
+    if os.environ.get("HERDR_PANE_ID"):
+        return window_key()
+    return "pgid-%d" % os.getpgrp()
+
+
 def _device(path):
     """The volume `path` is on, looking up to the first parent that exists."""
     while True:
@@ -123,11 +150,9 @@ def harness_env(env, canonical, home_env):
         _share_threads(env[SQLITE_ENV], canonical)
         _repair_rollout_paths(env[SQLITE_ENV], canonical)
         return
-    from ..box.paths import window_key
-
     base = SQLITE_BASE
     _warn_if_other_volume(base, canonical)
-    own = os.path.join(base, window_key())
+    own = os.path.join(base, _db_key())
     _sweep_dead_windows(base, own)
     # After the dead and the idle, and before the seed: a clone made on a full
     # volume is the copy that fills it.

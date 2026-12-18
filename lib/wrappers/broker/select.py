@@ -27,7 +27,22 @@ def _named(cfg, provider, account):
     except api.Unreachable as exc:
         return account, _cached_or_die(provider, account, exc)
     if row["error"]:
-        die("%s: %s" % (account, row["error"]))
+        # A probe failure is a measurement failure, not a verdict on the token.
+        # The endpoint that counts usage and the one that runs the model are
+        # different services, and the first can refuse a token the second still
+        # accepts: a claude setup-token carries user:inference and cannot read
+        # the usage API at all, and codex answered 401 here for an account that
+        # went on to run and reply.
+        #
+        # Dying on it also made such an account unfixable. A codex token lives an
+        # hour and is refreshed by the next run, so an account nobody touched for
+        # a day looks rejected; the cure is a run, and a run was the one thing
+        # this refused. Naming the account meant it could not even be started to
+        # heal itself.
+        #
+        # So say it and go on. If the token really is revoked, the harness fails
+        # with the provider's own words, which beats guessing here.
+        warn("%s: %s" % (account, row["error"]))
     if row["auth"]:
         credentials.ensure(provider, [row])
         return account, row["auth"]

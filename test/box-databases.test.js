@@ -989,3 +989,115 @@ print(json.dumps({
   assert.equal(got.lock_file_there, true, "and so does the agreement inside it");
   assert.equal(got.detached_there, true, "a detached set belongs to whoever detached it");
 });
+
+test("taking a set never removes the lock that other windows agree on", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(os.path.join(base, codex_db.LOCK_DIR))
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp())
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+name = "pgid-%d" % done.pid
+mkset(name)
+lock = codex_db._lock_path(base, name)
+open(lock, "w").close()
+before = os.stat(lock).st_ino
+
+took = codex_db._take_set(base, name, own)
+
+# The window that starts next takes the SAME file, not a new one at the same
+# path. Removing the name was the last place this code still split a lock from
+# the thing it stands for.
+after = os.stat(lock).st_ino if os.path.exists(lock) else None
+fresh = os.path.join(base, name)
+os.makedirs(fresh)
+held = codex_db.hold_own(fresh)
+print(json.dumps({
+    "took": took,
+    "lock_survived": after is not None,
+    "same_file": before == after,
+    "next_window_held_it": held is not None,
+    "locked_inode": os.stat(lock).st_ino == before,
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.took, true, "the dead set still goes");
+  assert.equal(got.lock_survived, true, "but the agreement about its name does not");
+  assert.equal(got.same_file, true, "and it is the same file, not a new one at the same path");
+  assert.equal(got.next_window_held_it, true, "so the next window locks what everyone else looks at");
+  assert.equal(got.locked_inode, true, "on the inode the path still names");
+});
+
+test("the real start path hands the lock to the harness, and the kernel keeps it", async (t) => {
+  const dir = await temp(t);
+  // Not a stub of the sequence: harness_env itself claims the set, then the
+  // process is handed over with execv exactly as the launcher does it. The
+  // question is whether the lock is still held AFTER the handover, by a
+  // program that knows nothing about it.
+  const out = engine(`
+import json, os, subprocess, sys, time
+from broker.providers import codex_db
+
+root = ${JSON.stringify(dir)}
+base = os.path.join(root, "codex-db")
+canonical = os.path.join(root, "canonical")
+os.makedirs(base)
+os.makedirs(canonical)
+codex_db.SQLITE_BASE = base
+
+child = subprocess.Popen([sys.executable, "-I", "-c", """
+import os, sys
+sys.path.insert(0, %r)
+from broker.providers import codex_db
+codex_db.SQLITE_BASE = %r
+env = {}
+codex_db.harness_env(env, %r, "CODEX_HOME")
+print(env.get(codex_db.SQLITE_ENV, ""), flush=True)
+# The second line comes from the EXEC'D program, not from this one. Checking
+# after only the first line asked the question while python still held the
+# descriptor in the ordinary way, so the test passed whether or not the
+# handover kept it - which is a test that proves nothing.
+# "exec" on purpose: without it sh forks sleep and stays, so terminating sh
+# leaves the grandchild holding the descriptor - which is the design working,
+# and a slow test. One holder makes the release observable.
+os.execv("/bin/sh", ["/bin/sh", "-c", "echo handed; exec sleep 20"])
+""" % (os.path.join(os.getcwd(), "lib", "wrappers"), base, canonical)],
+    stdout=subprocess.PIPE, text=True)
+own = child.stdout.readline().strip()
+handed = child.stdout.readline().strip()
+
+taken = None
+if own:
+    name = os.path.basename(own)
+    # Somebody else asking the same question the sweep asks.
+    empty, handle = codex_db._nobody_inside(own)
+    taken = empty
+    if handle is not None:
+        os.close(handle)
+child.terminate()
+child.wait()
+time.sleep(0.4)
+after, handle2 = codex_db._nobody_inside(own) if own else (None, None)
+if handle2 is not None:
+    os.close(handle2)
+print(json.dumps({"own": bool(own), "handed": handed == "handed",
+                  "while_alive": taken, "after_exit": after}))
+`, { HOME: dir, BROKER_REAL_HOME: dir, CODEX_HOME: dir });
+  const got = JSON.parse(out.trim().split("\n").pop());
+  assert.equal(got.own, true, "the start path gave the window a set of its own");
+  assert.equal(got.handed, true, "and the question below is asked AFTER the handover");
+  assert.equal(got.while_alive, false, "and nobody else may take it while the harness runs");
+  assert.equal(got.after_exit, true, "the kernel frees it when the last holder is gone");
+});

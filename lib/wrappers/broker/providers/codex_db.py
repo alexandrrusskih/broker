@@ -607,12 +607,15 @@ def _take_set(base, name, own):
         if held is not None:
             os.close(held)
     shutil.rmtree(going, ignore_errors=True)
-    # The agreement outlives the set by design: it is 0 bytes, and a stale one
-    # is free to take, so it costs nothing and answers the next window honestly.
-    try:
-        os.unlink(_lock_path(base, name))
-    except OSError:
-        pass
+    # The lock file STAYS. It is 0 bytes, a stale one is free to take, and it
+    # costs nothing to leave.
+    #
+    # Removing it was the same defect as putting it inside the set, in the one
+    # place left that still removed a name. By the time the rmtree above is
+    # done, a new window may already hold this very lock; unlinking the name
+    # then leaves it holding an orphaned inode while the path is free for
+    # somebody else to create and lock. Found by finik/verify1 in d16ae20, the
+    # commit that fixed the first version of this mistake.
     return True
 
 

@@ -689,12 +689,26 @@ drops below `BROKER_CODEX_DB_FLOOR_GB` (25 by default; **0 turns it off, and
 with it the only thing that frees space when the volume fills**). The other
 removes the sets of windows whose process group is gone.
 
-A window announces that it is alive by holding `window.lock` inside its own
-set, and a sweep removes nothing it cannot lock itself. The lock is taken
-before the harness is told where to write, and it is held until the LAST
-process using those databases is gone: `execv` carries the descriptor into the
-harness, `fork` copies it to the harness's children, and the kernel frees it
-only when every one of them has closed it.
+A window announces that it is alive by holding a lock in
+`codex-db/locks/<key>.lock`, and a sweep removes nothing it cannot lock itself.
+
+The lock sits BESIDE the pool, never inside the set it protects, and that is
+the whole point of where it is. A descriptor holds an inode; it never holds a
+name. Put the lock inside the set and the removal deletes it on the way
+through, after which a window that starts creates a new file at the same path,
+locks it, and agrees with itself — while the sweep is still deleting the rest
+of that set underneath it.
+
+A set is also renamed out of the way before a single file goes, so its name is
+free at once and a window that starts gets a clean set instead of a
+half-removed one.
+
+The lock is taken before the harness is told where to write, and it lasts as
+long as the descriptor does: `execv` carries it into the harness and `fork`
+copies it to the harness's children, so the kernel frees it when the last
+holder closes it. A child that deliberately closes its descriptors, or re-execs
+with close-on-exec set, drops out of that count — the guarantee covers what
+inherits the descriptor, not every process that may touch the files.
 
 Warning: do not put this pool on a network volume or share it between
 machines. `flock` is reliable on a local filesystem and is not on a network
@@ -703,13 +717,16 @@ reads the mount table and refuses to sweep at all when it cannot see the word
 `local` there, so a shared pool grows without bound instead of losing a live
 window's history. That refusal is the safe failure, not a bug to work around.
 
-Warning: a machine where `window.lock` cannot be taken starts no codex window.
-The run ends with a message naming the lock. This is deliberate — the
-alternative is a window writing into a set that a sweep still believes belongs
-to nobody — but it does mean an unwritable pool stops work rather than
-degrading it.
+Warning: a window whose set exists but cannot be locked does not start. The
+run ends with a message naming the lock, deliberately — the alternative is a
+window writing into a set that a sweep still believes belongs to nobody.
 
-A set made before locks existed has no `window.lock`, and those are still
+A pool that cannot be created at all is a different case and does not end the
+run: there is no set of its own, so there is nothing for a sweep to take, and
+the window falls back to the shared databases. An earlier version of this
+section claimed both cases ended the run, which the code never did.
+
+A set made before locks existed has no lock of its own, and those are still
 judged by their process group alone. That path is weaker, and it is kept
 because removing it would take protection away from windows that are open
 right now.

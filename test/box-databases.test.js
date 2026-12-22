@@ -794,7 +794,8 @@ finally:
     living.terminate()
     living.wait()
 print(json.dumps({
-    "locks": [os.path.exists(os.path.join(p, codex_db.LOCK_NAME)) for p in (dead, alive)],
+    "locks": [os.path.exists(codex_db._lock_path(base, os.path.basename(p)))
+              for p in (dead, alive)],
     "dead_ok": dead_ok,
     "alive_ok": alive_ok,
 }))
@@ -805,7 +806,7 @@ print(json.dumps({
   assert.equal(got.alive_ok, false, "an older set whose group lives is still kept");
 });
 
-test("the floor sweep keeps the lock until the removal is finished", async (t) => {
+test("a set is detached from its name before it is deleted", async (t) => {
   const dir = await temp(t);
   const out = engine(`
 import json, os, subprocess
@@ -824,26 +825,30 @@ def mkset(name):
 own = mkset("pgid-%d" % os.getpgrp())
 done = subprocess.Popen(["true"], start_new_session=True)
 done.wait()
-dead = mkset("pgid-%d" % done.pid)
-# A lock file nobody holds: the window that made it is gone.
-open(os.path.join(dead, codex_db.LOCK_NAME), "w").close()
+name = "pgid-%d" % done.pid
+dead = mkset(name)
+# A lock nobody holds, in the place the agreement actually lives: beside the
+# pool, not inside the set. Inside is what defeated the first version.
+os.makedirs(os.path.join(base, codex_db.LOCK_DIR), exist_ok=True)
+open(codex_db._lock_path(base, name), "w").close()
+inside = os.path.exists(os.path.join(dead, "window.lock"))
 
-allowed, held = codex_db._may_take(base, os.path.basename(dead), own, keep=True)
-# The handle must still be a live descriptor, or there is nothing holding the
-# set while the rmtree runs.
-usable = False
-if held is not None:
-    try:
-        os.fstat(held)
-        usable = True
-    except OSError:
-        usable = False
-print(json.dumps({"allowed": allowed, "held": held is not None, "usable": usable}))
+took = codex_db._take_set(base, name, own)
+leftovers = [n for n in os.listdir(base) if n.startswith(codex_db.GOING_PREFIX)]
+print(json.dumps({
+    "took": took,
+    "lock_inside_the_set": inside,
+    "name_is_free": not os.path.exists(dead),
+    "nothing_detached_left": leftovers == [],
+    "own_untouched": os.path.isdir(own),
+}))
 `, { HOME: dir, BROKER_REAL_HOME: dir });
   const got = JSON.parse(out);
-  assert.equal(got.allowed, true, "an unheld lock means the window is gone");
-  assert.equal(got.held, true, "keep=True hands the caller the lock itself");
-  assert.equal(got.usable, true, "and it is still open, so the removal is covered");
+  assert.equal(got.lock_inside_the_set, false, "the agreement is never inside what gets deleted");
+  assert.equal(got.took, true, "an unheld lock means the window is gone");
+  assert.equal(got.name_is_free, true, "the name is free at once, so a new window gets a clean set");
+  assert.equal(got.nothing_detached_left, true, "and the detached copy is gone too");
+  assert.equal(got.own_untouched, true, "this window's own set is never a candidate");
 });
 
 test("a lock file replaced under the sweep is not judged this round", async (t) => {
@@ -856,7 +861,8 @@ base = os.path.join(${JSON.stringify(dir)}, "codex-db")
 os.makedirs(base)
 path = os.path.join(base, "pgid-%d" % 999999)
 os.makedirs(path)
-target = os.path.join(path, codex_db.LOCK_NAME)
+os.makedirs(os.path.join(base, codex_db.LOCK_DIR), exist_ok=True)
+target = codex_db._lock_path(base, os.path.basename(path))
 open(target, "w").close()
 
 real = codex_db._same_file
@@ -901,4 +907,85 @@ print(json.dumps({"allowed": allowed, "still_there": os.path.isdir(path)}))
   const got = JSON.parse(out);
   assert.equal(got.allowed, false, "an unknown volume is not swept at all");
   assert.equal(got.still_there, true, "and the set is left exactly where it was");
+});
+
+test("the name is already free by the time anything is deleted", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, shutil, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(os.path.join(base, codex_db.LOCK_DIR))
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp())
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+name = "pgid-%d" % done.pid
+dead = mkset(name)
+open(codex_db._lock_path(base, name), "w").close()
+
+# The defect this ordering exists to close: the set used to be deleted IN
+# PLACE, so for the length of the rmtree the name still answered while its
+# files went. A window starting then landed in a half-removed set.
+seen = {}
+real = shutil.rmtree
+
+def watch(path, **kw):
+    seen["name_free_when_deleting_began"] = not os.path.exists(dead)
+    seen["deleting"] = os.path.basename(path).startswith(codex_db.GOING_PREFIX)
+    return real(path, **kw)
+
+shutil.rmtree = watch
+try:
+    codex_db._take_set(base, name, own)
+finally:
+    shutil.rmtree = real
+print(json.dumps(seen))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.name_free_when_deleting_began, true,
+    "the set is detached before a single file goes, so no window can land in it");
+  assert.equal(got.deleting, true, "and what is deleted is the detached copy, not the live name");
+});
+
+test("the lock directory is never mistaken for a window's set", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+locks = os.path.join(base, codex_db.LOCK_DIR)
+os.makedirs(locks)
+open(os.path.join(locks, "pgid-1.lock"), "w").close()
+going = os.path.join(base, "%spgid-2-99" % codex_db.GOING_PREFIX)
+os.makedirs(going)
+
+own = os.path.join(base, "pgid-%d" % os.getpgrp())
+os.makedirs(own)
+
+judged = {n: codex_db._may_take(base, n, own)[0]
+          for n in (codex_db.LOCK_DIR, os.path.basename(going))}
+codex_db._sweep_dead_windows(base, own)
+print(json.dumps({
+    "judged": judged,
+    "locks_there": os.path.isdir(locks),
+    "lock_file_there": os.path.isfile(os.path.join(locks, "pgid-1.lock")),
+    "detached_there": os.path.isdir(going),
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.deepEqual(got.judged, { locks: false, ".going-pgid-2-99": false },
+    "neither the agreement nor another sweep's work is a candidate");
+  assert.equal(got.locks_there, true, "the lock directory survives a sweep");
+  assert.equal(got.lock_file_there, true, "and so does the agreement inside it");
+  assert.equal(got.detached_there, true, "a detached set belongs to whoever detached it");
 });

@@ -204,7 +204,15 @@ def harness_env(env, canonical, home_env):
     try:
         os.makedirs(own, mode=0o700, exist_ok=True)
     except OSError:
-        return  # the shared ones are worse, but they are better than no start
+        # No set of its own, so there is nothing for a sweep to take out from
+        # under this window: it falls back to the shared databases, which is
+        # worse than its own and better than no start.
+        #
+        # Said plainly because the README used to claim otherwise: a pool that
+        # cannot even be CREATED does not end the run, it degrades. Only a set
+        # that exists and cannot be LOCKED ends it. finik/verify1 found the
+        # claim and the code disagreeing, 22 December.
+        return
     # The claim comes before the seed and before the harness is told where to
     # write, so there is no moment in which this window is using databases that
     # a sweep still believes are nobody's.
@@ -219,7 +227,8 @@ def harness_env(env, canonical, home_env):
         from ..out import die
 
         die("cannot hold %s, so this window will not use databases that a "
-            "sweep would believe are nobody's" % os.path.join(own, LOCK_NAME))
+            "sweep would believe are nobody's"
+            % _lock_path(os.path.dirname(own), os.path.basename(own)))
     if fresh:
         _seed_databases(own, canonical)
     env[SQLITE_ENV] = own
@@ -335,7 +344,34 @@ def _confirmed_gone(name):
     return None
 
 
-LOCK_NAME = "window.lock"
+# The locks live OUTSIDE every set, and that is the whole point of where they
+# are. The first version of this put window.lock INSIDE the set it protects,
+# which defeats itself: rmtree unlinks that file on its way through, the NAME
+# then belongs to nobody, and a window starting in that moment creates a new
+# file at the same path, locks it, and passes an inode check - because its
+# descriptor and the path now agree on the new inode - while the sweep is still
+# deleting the rest of the set underneath it. Reproduced on mini, 22 December.
+# Found by finik/verify1.
+#
+# A descriptor holds an inode. It never holds a name. So the thing two
+# processes agree on has to be somewhere neither of them is deleting.
+LOCK_DIR = "locks"
+
+# A set being taken is renamed out of the way before it is deleted, so the name
+# it had is free at once and a new window gets a clean set instead of racing a
+# half-removed one. Both sweeps skip these, and so does anything that lists the
+# pool.
+GOING_PREFIX = ".going-"
+
+
+def _lock_path(base, name):
+    """Where the agreement about one set lives: beside the pool, not in it."""
+    return os.path.join(base, LOCK_DIR, "%s.lock" % name)
+
+
+def _skip_name(name):
+    """Names in the pool that are not a window's set and never get swept."""
+    return name == LOCK_DIR or name.startswith(GOING_PREFIX) or name.startswith(".")
 
 # The descriptors this process holds. A lock lives with the OPEN FILE, so the
 # descriptor must stay open for the whole run: let it be collected and the lock
@@ -386,7 +422,12 @@ def hold_own(path):
     """
     import fcntl
 
-    target = os.path.join(path, LOCK_NAME)
+    base, name = os.path.dirname(path), os.path.basename(path)
+    target = _lock_path(base, name)
+    try:
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    except OSError:
+        return None
     for _attempt in range(3):
         try:
             handle = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
@@ -420,7 +461,7 @@ def _nobody_inside(path):
     """
     import fcntl
 
-    target = os.path.join(path, LOCK_NAME)
+    target = _lock_path(os.path.dirname(path), os.path.basename(path))
     if os.path.islink(target) or not os.path.isfile(target):
         return None, None  # an older window, or not a lock at all
     try:
@@ -508,6 +549,11 @@ def _may_take(base, name, own, keep=False):
     remove today's protection from them instead of adding to it.
     """
     path = os.path.join(base, name)
+    # The lock directory is not a window's set, and neither is one already
+    # detached for removal. Judging either would mean deleting the agreement
+    # itself, or racing another sweep's own work.
+    if _skip_name(name):
+        return False, None
     # A link is never followed: isdir says yes for a link to a directory, and
     # rmtree then refuses the link while ignore_errors hides the refusal.
     if path == own or os.path.islink(path) or not os.path.isdir(path):
@@ -526,6 +572,48 @@ def _may_take(base, name, own, keep=False):
     if _confirmed_gone(name) is None:
         return False, None
     return True, None
+
+
+def _take_set(base, name, own):
+    """Remove one set, with nothing able to start in it halfway through.
+
+    The order is what makes this safe, and it is not the obvious order:
+
+      1. hold the lock, which lives OUTSIDE the set, so the removal cannot
+         delete the very thing the two sides agree on
+      2. ask again, with the lock held
+      3. RENAME the set out of the way, which is atomic
+      4. release the lock
+      5. delete the renamed copy, now racing nobody
+
+    Step 3 is why the lock can be released so early. Once the name is free a
+    window that starts gets a clean set at the old name, and the thing being
+    deleted is reachable under a name no sweep looks at. Deleting in place
+    instead leaves a window of time in which the set still answers to its own
+    name while half its files are gone.
+    """
+    import shutil
+
+    path = os.path.join(base, name)
+    allowed, held = _may_take(base, name, own, keep=True)
+    if not allowed:
+        return False
+    going = os.path.join(base, "%s%s-%d" % (GOING_PREFIX, name, os.getpid()))
+    try:
+        os.rename(path, going)
+    except OSError:
+        return False  # somebody got there first, or it cannot be moved
+    finally:
+        if held is not None:
+            os.close(held)
+    shutil.rmtree(going, ignore_errors=True)
+    # The agreement outlives the set by design: it is 0 bytes, and a stale one
+    # is free to take, so it costs nothing and answers the next window honestly.
+    try:
+        os.unlink(_lock_path(base, name))
+    except OSError:
+        pass
+    return True
 
 
 def _sweep_for_room(base, own):
@@ -593,17 +681,8 @@ def _sweep_for_room(base, own):
         # list was built before the sort and before every earlier removal, and
         # a group number freed back then can belong to a process that started
         # since. A set is taken on a check that is current, or it is not taken.
-        allowed, held = _may_take(base, os.path.basename(path), own, keep=True)
-        if not allowed:
+        if not _take_set(base, os.path.basename(path), own):
             continue
-        # The lock is held THROUGH the removal and closed after it. A window
-        # cannot start in this set while the rmtree runs, which is the whole
-        # point of taking it rather than only asking.
-        try:
-            shutil.rmtree(path, ignore_errors=True)
-        finally:
-            if held is not None:
-                os.close(held)
         warn("  took %s - that window rebuilds its index when it next starts"
              % os.path.basename(path))
         free = _free_gb(base)
@@ -680,14 +759,7 @@ def _sweep_dead_windows(base, own):
         # time, and a group number freed before it can belong to a process that
         # started during it. A set is taken on a check that is current, or it
         # is not taken.
-        allowed, held = _may_take(base, name, own, keep=True)
-        if not allowed:
-            continue
-        try:
-            shutil.rmtree(path, ignore_errors=True)
-        finally:
-            if held is not None:
-                os.close(held)
+        _take_set(base, name, own)
 
 
 def _repair_rollout_paths(directory, canonical):

@@ -124,7 +124,11 @@ def real_bin(provider):
     # re-invoke the command by name, which under a shim never terminates.
     vendored = getattr(provider, "vendored_bins", lambda: [])()
     for candidate in list(vendored) + list(getattr(provider, "REAL_BINS", (provider.REAL_BIN,))):
-        if candidate and os.access(candidate, os.X_OK) and not _is_shim(candidate):
+        # isfile as well as X_OK: on a DIRECTORY the execute bit only means the
+        # directory may be traversed, so os.access alone sends a directory to
+        # execv, which raises PermissionError. The PATH loop below has always
+        # checked this; the vendored list had not.
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not _is_shim(candidate):
             return candidate
     for directory in (os.environ.get("PATH") or "").split(os.pathsep):
         candidate = os.path.join(directory, provider.BIN)

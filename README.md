@@ -677,6 +677,43 @@ it is a real feature, and the price is that the account the broker picked is no
 longer the account you run on. Re-enable it with `codex features enable
 daemon_auto_start` only if you have stopped caring about the pick.
 
+### A window's databases, and what keeps them
+
+Each codex window gets its own copy of the SQLite set, under
+`~/.cache/broker-box/codex-db/<key>`. That copy is the only place that window's
+conversations live until `_share_threads` carries them to the canonical set, so
+removing one is not reclaiming space, it is deleting history.
+
+Two sweeps run at window start, and only there. One frees room when the volume
+drops below `BROKER_CODEX_DB_FLOOR_GB` (25 by default; **0 turns it off, and
+with it the only thing that frees space when the volume fills**). The other
+removes the sets of windows whose process group is gone.
+
+A window announces that it is alive by holding `window.lock` inside its own
+set, and a sweep removes nothing it cannot lock itself. The lock is taken
+before the harness is told where to write, and it is held until the LAST
+process using those databases is gone: `execv` carries the descriptor into the
+harness, `fork` copies it to the harness's children, and the kernel frees it
+only when every one of them has closed it.
+
+Warning: do not put this pool on a network volume or share it between
+machines. `flock` is reliable on a local filesystem and is not on a network
+one, and a process group number means nothing on another host. The broker
+reads the mount table and refuses to sweep at all when it cannot see the word
+`local` there, so a shared pool grows without bound instead of losing a live
+window's history. That refusal is the safe failure, not a bug to work around.
+
+Warning: a machine where `window.lock` cannot be taken starts no codex window.
+The run ends with a message naming the lock. This is deliberate — the
+alternative is a window writing into a set that a sweep still believes belongs
+to nobody — but it does mean an unwritable pool stops work rather than
+degrading it.
+
+A set made before locks existed has no `window.lock`, and those are still
+judged by their process group alone. That path is weaker, and it is kept
+because removing it would take protection away from windows that are open
+right now.
+
 ## broker-agy: the same, for agy
 
 agy has no config-dir variable — it reads `$HOME/.gemini` and nothing else — so a

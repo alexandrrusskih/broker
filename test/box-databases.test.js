@@ -722,3 +722,183 @@ print(json.dumps({
   assert.equal(got.dead, true, "a group that came back keeps its databases");
   assert.equal(got.own, true, "this window's own set is never a candidate");
 });
+
+test("a set whose window lock is held is never taken, however dead it looks", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import fcntl, json, os, subprocess, time
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp())
+# A group that really is gone, so every other check says "take it".
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+dead = mkset("pgid-%d" % done.pid)
+
+# Somebody is inside all the same, and says so the only way that cannot lie.
+holder = codex_db.hold_own(dead)
+assert holder is not None
+
+allowed, held = codex_db._may_take(base, os.path.basename(dead), own)
+print(json.dumps({
+    "allowed": allowed,
+    "handed_a_lock": held is not None,
+    "group_says_gone": codex_db._confirmed_gone(os.path.basename(dead)) is not None,
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.group_says_gone, true, "the group really is gone, so only the lock can save it");
+  assert.equal(got.allowed, false, "a held lock keeps the set whatever the group says");
+  assert.equal(got.handed_a_lock, false, "nothing is handed back for a set that stays");
+});
+
+test("a set with no lock file is still judged by its process group", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp())
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+dead = mkset("pgid-%d" % done.pid)          # no lock file: an older window
+# A group that really exists: a session leader IS its own group, which a bare
+# parent pid is not. Using os.getppid() here asked about a group nobody had.
+living = subprocess.Popen(["sleep", "30"], start_new_session=True)
+alive = mkset("pgid-%d" % living.pid)       # no lock file, group still there
+
+try:
+    dead_ok, _h1 = codex_db._may_take(base, os.path.basename(dead), own)
+    alive_ok, _h2 = codex_db._may_take(base, os.path.basename(alive), own)
+finally:
+    living.terminate()
+    living.wait()
+print(json.dumps({
+    "locks": [os.path.exists(os.path.join(p, codex_db.LOCK_NAME)) for p in (dead, alive)],
+    "dead_ok": dead_ok,
+    "alive_ok": alive_ok,
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.deepEqual(got.locks, [false, false], "neither set has a lock, which is the point");
+  assert.equal(got.dead_ok, true, "an older set whose group is gone is still taken");
+  assert.equal(got.alive_ok, false, "an older set whose group lives is still kept");
+});
+
+test("the floor sweep keeps the lock until the removal is finished", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp())
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+dead = mkset("pgid-%d" % done.pid)
+# A lock file nobody holds: the window that made it is gone.
+open(os.path.join(dead, codex_db.LOCK_NAME), "w").close()
+
+allowed, held = codex_db._may_take(base, os.path.basename(dead), own, keep=True)
+# The handle must still be a live descriptor, or there is nothing holding the
+# set while the rmtree runs.
+usable = False
+if held is not None:
+    try:
+        os.fstat(held)
+        usable = True
+    except OSError:
+        usable = False
+print(json.dumps({"allowed": allowed, "held": held is not None, "usable": usable}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.allowed, true, "an unheld lock means the window is gone");
+  assert.equal(got.held, true, "keep=True hands the caller the lock itself");
+  assert.equal(got.usable, true, "and it is still open, so the removal is covered");
+});
+
+test("a lock file replaced under the sweep is not judged this round", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+path = os.path.join(base, "pgid-%d" % 999999)
+os.makedirs(path)
+target = os.path.join(path, codex_db.LOCK_NAME)
+open(target, "w").close()
+
+real = codex_db._same_file
+# The file is swapped between the lock and the inode check, which is the race
+# measured on 22 December: a held lock does not protect a PATH.
+def swapped(handle, where):
+    return False
+
+codex_db._same_file = swapped
+try:
+    empty, held = codex_db._nobody_inside(path)
+finally:
+    codex_db._same_file = real
+print(json.dumps({"empty": empty, "held": held is not None}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.empty, false, "a file that was replaced cannot be claimed empty");
+  assert.equal(got.held, false, "and no handle is handed out for it");
+});
+
+test("no window's databases are swept on a volume this code cannot vouch for", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+path = os.path.join(base, "pgid-999999")
+os.makedirs(path)
+with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+    fh.write("x")
+
+real = codex_db._local_volume
+codex_db._local_volume = lambda where: False
+try:
+    allowed = codex_db.sweeps_allowed(base)
+finally:
+    codex_db._local_volume = real
+print(json.dumps({"allowed": allowed, "still_there": os.path.isdir(path)}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.allowed, false, "an unknown volume is not swept at all");
+  assert.equal(got.still_there, true, "and the set is left exactly where it was");
+});

@@ -273,13 +273,45 @@ def _room_floor():
         return ROOM_FLOOR_GB
 
 
+def _confirmed_gone(name):
+    """The process group of a set, but only when this code can CONFIRM it left.
+
+    None for everything else, and the cases are not the same thing:
+
+    - a name that is not a group at all, such as the canonical digest,
+    - a group number this code cannot parse, such as "pgid-abc",
+    - a group that still exists,
+    - a group whose existence cannot be tested, because it is not ours to
+      signal.
+
+    Unknown is not gone. A sweep that treats the two alike takes a set that
+    somebody is writing, and the set is the only copy of that window's history.
+    """
+    if not name.startswith("pgid-"):
+        return None
+    try:
+        group = int(name[len("pgid-"):])
+    except ValueError:
+        return None
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return group
+    except OSError:
+        return None
+    return None
+
+
 def _sweep_for_room(base, own):
     """Take other windows' databases while this volume is below the floor.
 
-    Oldest first, and never this window's own set nor a process group that
-    still exists. It says every removal out loud: a slower start is a thing
-    the person should be able to explain, and silence here would read as the
-    index having been lost.
+    Oldest first, and only a "pgid-" set whose process group is confirmed
+    gone. Never this window's own set, never the canonical one, and never a
+    name this code cannot check.
+
+    It says every removal out loud: a slower start is a thing the person should
+    be able to explain, and silence here would read as the index having been
+    lost.
     """
     import shutil
     import time
@@ -307,16 +339,27 @@ def _sweep_for_room(base, own):
         return
     for name in names:
         path = os.path.join(base, name)
-        if path == own or not os.path.isdir(path):
+        # A link is never followed here. os.path.isdir says yes for a link to a
+        # directory, and then rmtree refuses the link and, with errors ignored,
+        # takes nothing and says it took it. Whatever the link points at is
+        # somewhere this sweep was not asked to reach.
+        if path == own or os.path.islink(path) or not os.path.isdir(path):
             continue
-        if name.startswith("pgid-"):
-            try:
-                os.killpg(int(name[len("pgid-"):]), 0)
-                continue  # someone is still in it
-            except (ValueError, ProcessLookupError):
-                pass
-            except OSError:
-                continue  # exists, but not ours to signal
+        # Only a window this code can CONFIRM is gone. Everything else stays.
+        #
+        # This used to check the process group for a "pgid-" name and let every
+        # OTHER name fall through to the candidate list with no check at all.
+        # The canonical set is such a name, and it is the file every window
+        # clones FROM: taking it frees nothing in the clones and costs the next
+        # start a rebuild from every rollout on disk. Measured on finik, 20
+        # December: twelve sets, the canonical one the largest of them, and the
+        # floor about to be crossed by short runs that nothing was collecting.
+        #
+        # An unparseable name was let through too, because ValueError shared a
+        # branch with ProcessLookupError. "pgid-abc" is not a dead group, it is
+        # a name this code does not understand, and the two must not end alike.
+        if _confirmed_gone(name) is None:
+            continue
         when = newest(path)
         if when is not None:
             candidates.append((when, path))
@@ -326,6 +369,12 @@ def _sweep_for_room(base, own):
          "databases of other windows, oldest first, to get back to %g GB"
          % (free, base, floor))
     for _when, path in candidates:
+        # Asked again, here, with nothing between this and the removal. The
+        # list was built before the sort and before every earlier removal, and
+        # a group number freed back then can belong to a process that started
+        # since. A set is taken on a check that is current, or it is not taken.
+        if _confirmed_gone(os.path.basename(path)) is None:
+            continue
         shutil.rmtree(path, ignore_errors=True)
         warn("  took %s - that window rebuilds its index when it next starts"
              % os.path.basename(path))

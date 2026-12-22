@@ -468,6 +468,15 @@ def _sweep_dead_windows(base, own):
             continue  # unreadable, so not judged
         if idle < SWEEP_AFTER_S:
             continue  # gone, but perhaps mid-write: ten minutes of quiet first
+        # Asked again, here, with nothing between this and the removal, which
+        # is what the floor sweep does. The check above is separated from this
+        # point by untouched(), and that reads the directory and stats every
+        # file in it. A set holds hundreds of megabytes, so the walk takes real
+        # time, and a group number freed before it can belong to a process that
+        # started during it. A set is taken on a check that is current, or it
+        # is not taken.
+        if not _may_take(base, name, own):
+            continue
         shutil.rmtree(path, ignore_errors=True)
 
 

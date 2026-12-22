@@ -669,3 +669,56 @@ print(json.dumps({
   assert.deepEqual(got.kept, got.odd, "every name this code cannot vouch for is kept");
   assert.equal(got.dead, false, "the one real dead group still goes");
 });
+
+test("the age sweep asks about the group again, immediately before it removes", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name, age):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    inner = os.path.join(path, "thread_history_1.sqlite")
+    with open(inner, "w") as fh:
+        fh.write("x")
+    old = time.time() - age
+    os.utime(inner, (old, old))
+    os.utime(path, (old, old))
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp(), 0)
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+# Quiet for well past the ten minutes the branch waits for.
+dead = mkset("pgid-%d" % done.pid, codex_db.SWEEP_AFTER_S * 4)
+
+# Gone when the loop asked, somebody's again by the time it would remove. The
+# walk that measures age sits between those two moments.
+real = codex_db._confirmed_gone
+asked = []
+
+def again(name):
+    asked.append(name)
+    return None if asked.count(name) > 1 else real(name)
+
+codex_db._confirmed_gone = again
+try:
+    codex_db._sweep_dead_windows(base, own)
+finally:
+    codex_db._confirmed_gone = real
+
+print(json.dumps({
+    "dead": os.path.isdir(dead),
+    "own": os.path.isdir(own),
+    "asked": asked.count(os.path.basename(dead)),
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.asked, 2, "the group is checked when listed and again when taken");
+  assert.equal(got.dead, true, "a group that came back keeps its databases");
+  assert.equal(got.own, true, "this window's own set is never a candidate");
+});

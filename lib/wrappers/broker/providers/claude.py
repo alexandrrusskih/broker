@@ -116,6 +116,18 @@ NPM_GLOBS = (
 )
 
 
+def _is_program(path):
+    """Whether a path is a program this code may hand to execv.
+
+    os.access(X_OK) alone says yes to a DIRECTORY: on a directory the execute
+    bit means "may be traversed", not "may be run". The 2.1.355 installer put a
+    `bundles/` directory inside versions/, and `bundles` sorts above every
+    version number, so the newest-first pick returned the directory and execv
+    raised PermissionError. Measured on mini, 22 December.
+    """
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def _chosen_version():
     """The version the launcher pointed at before the shim took its place.
 
@@ -129,7 +141,7 @@ def _chosen_version():
             remembered = (json.load(fh).get("shim_previous") or {}).get("claude")
     except (OSError, ValueError):
         return None
-    if remembered and os.access(remembered, os.X_OK):
+    if remembered and _is_program(remembered):
         return remembered
     return None
 
@@ -139,13 +151,13 @@ def vendored_bins():
     import glob
 
     found = glob.glob(os.path.expanduser("~/.local/share/claude/versions/*"))
-    native = sorted((f for f in found if os.access(f, os.X_OK)), reverse=True)
+    native = sorted((f for f in found if _is_program(f)), reverse=True)
     chosen = _chosen_version()
     if chosen:
         native = [chosen] + [f for f in native if f != chosen]
     packaged = []
     for pattern in NPM_GLOBS:
-        packaged += [f for f in sorted(glob.glob(pattern)) if os.access(f, os.X_OK)]
+        packaged += [f for f in sorted(glob.glob(pattern)) if _is_program(f)]
     return native + packaged
 
 

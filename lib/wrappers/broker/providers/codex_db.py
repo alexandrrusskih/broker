@@ -192,15 +192,34 @@ def harness_env(env, canonical, home_env):
     base = SQLITE_BASE
     _warn_if_other_volume(base, canonical)
     own = os.path.join(base, _db_key())
-    _sweep_dead_windows(base, own)
-    # After the dead and the idle, and before the seed: a clone made on a full
-    # volume is the copy that fills it.
-    _sweep_for_room(base, own)
+    # Nothing is swept on a volume whose locks cannot be trusted, and nothing
+    # is swept on a pool another machine may hold. The check comes before both
+    # sweeps because it governs both.
+    if sweeps_allowed(base):
+        _sweep_dead_windows(base, own)
+        # After the dead and the idle, and before the seed: a clone made on a
+        # full volume is the copy that fills it.
+        _sweep_for_room(base, own)
     fresh = not os.path.isdir(own)
     try:
         os.makedirs(own, mode=0o700, exist_ok=True)
     except OSError:
         return  # the shared ones are worse, but they are better than no start
+    # The claim comes before the seed and before the harness is told where to
+    # write, so there is no moment in which this window is using databases that
+    # a sweep still believes are nobody's.
+    #
+    # It ENDS THE RUN when it fails, and that is deliberate. The alternative is
+    # a window writing into a set no sweep can see is in use, which is the harm
+    # this whole change exists to prevent. finik/pm set that condition.
+    #
+    # The cost is stated rather than hidden: a machine where this lock cannot
+    # be taken starts no codex window at all, and the message has to say why.
+    if hold_own(own) is None:
+        from ..out import die
+
+        die("cannot hold %s, so this window will not use databases that a "
+            "sweep would believe are nobody's" % os.path.join(own, LOCK_NAME))
     if fresh:
         _seed_databases(own, canonical)
     env[SQLITE_ENV] = own
@@ -316,19 +335,197 @@ def _confirmed_gone(name):
     return None
 
 
-def _may_take(base, name, own):
+LOCK_NAME = "window.lock"
+
+# The descriptors this process holds. A lock lives with the OPEN FILE, so the
+# descriptor must stay open for the whole run: let it be collected and the lock
+# goes with it, silently.
+_HELD = []
+
+
+def _same_file(handle, path):
+    """Whether the descriptor and the path are still the same file.
+
+    Measured, 22 December: a held flock does NOT protect a PATH. Remove the
+    lock file and make it again, and the next process takes the lock on the new
+    inode while the first one still believes it holds the set. So both sides
+    compare what they locked with what the path names now, and a mismatch means
+    the file was replaced under them.
+    """
+    try:
+        here = os.fstat(handle)
+        there = os.stat(path)
+    except OSError:
+        return False
+    return (here.st_ino, here.st_dev) == (there.st_ino, there.st_dev)
+
+
+def _uncloexec(handle):
+    """Let the lock cross execv, which is the only reason this works.
+
+    Python marks every descriptor close-on-exec. The broker takes the lock and
+    then execv's the harness, so without this the lock dies at the handover and
+    the sweep sees a free lock on a live window. Measured both ways on mini,
+    22 December: with this line a taker is refused while the harness runs; with
+    it removed the taker succeeds while the harness is still running.
+    """
+    import fcntl
+
+    flags = fcntl.fcntl(handle, fcntl.F_GETFD)
+    fcntl.fcntl(handle, fcntl.F_SETFD, flags & ~fcntl.FD_CLOEXEC)
+
+
+def hold_own(path):
+    """Take this window's own lock, or None when it cannot be held.
+
+    Kept for the life of the run, and inherited: execv carries the descriptor,
+    fork copies it, and the kernel frees the lock when the LAST holder is gone.
+    Measured: a harness that forks a worker and exits leaves the set locked
+    until the worker exits too, which is exactly "until the last user of these
+    databases is finished".
+    """
+    import fcntl
+
+    target = os.path.join(path, LOCK_NAME)
+    for _attempt in range(3):
+        try:
+            handle = os.open(target, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(handle)
+            return None  # somebody is in our own set: never two in one
+        if _same_file(handle, target):
+            _uncloexec(handle)
+            _HELD.append(handle)
+            return handle
+        os.close(handle)  # replaced between the open and the lock: ask again
+    return None
+
+
+def _nobody_inside(path):
+    """Whether a set is empty of live windows, and a handle to keep it so.
+
+    Three answers, and they are not the same thing:
+      (True, handle)  nobody is inside, and this handle holds it that way until
+                      the removal is finished. The caller must keep it.
+      (False, None)   somebody is inside. The set stays.
+      (None, None)    there is no lock file, so this set was made before locks
+                      existed. The caller falls back to the process group.
+
+    The handle matters as much as the answer. A lock released before the rmtree
+    leaves the same gap the check was added to close.
+    """
+    import fcntl
+
+    target = os.path.join(path, LOCK_NAME)
+    if os.path.islink(target) or not os.path.isfile(target):
+        return None, None  # an older window, or not a lock at all
+    try:
+        # Never O_CREAT here: this set is not ours, and making a file inside it
+        # would be a write into somebody else's databases.
+        handle = os.open(target, os.O_RDONLY)
+    except OSError:
+        return False, None  # cannot look, so cannot claim it is empty
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(handle)
+        return False, None  # held: a window is in there
+    if not _same_file(handle, target):
+        os.close(handle)
+        return False, None  # replaced under us; not ours to judge this round
+    return True, handle
+
+
+def _local_volume(base):
+    """Whether the pool is on a volume whose locks mean what they say.
+
+    flock is reliable on a local filesystem and is not on a network one, and
+    `os.statvfs` does not say which this is - measured on macOS, it carries no
+    f_fstypename at all. So the mount table is read, and the volume must say
+    "local" in as many words. Anything this cannot identify counts as unknown,
+    and an unknown volume is not swept.
+    """
+    import subprocess
+
+    try:
+        out = subprocess.run(["/bin/df", "-P", base], capture_output=True,
+                             text=True, timeout=5)
+        rows = out.stdout.strip().splitlines()
+        if out.returncode != 0 or len(rows) < 2:
+            return False
+        device = rows[1].split()[0]
+        table = subprocess.run(["/sbin/mount"], capture_output=True,
+                               text=True, timeout=5)
+        if table.returncode != 0:
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for line in table.stdout.splitlines():
+        if line.split(" on ")[0] == device:
+            return "local" in line.rsplit("(", 1)[-1].lower().split(", ")
+    return False
+
+
+def sweeps_allowed(base):
+    """Whether either sweep may run here at all.
+
+    A shared pool is one more host's windows than this code can ask about: a
+    process group number means nothing across machines, and neither does a lock
+    this kernel cannot see. The existing sharing already depends on the pool
+    being local and unmounted anywhere else - it is not in BOX_SHARED, and the
+    link to it is taken out of the profile at every start.
+    """
+    from ..out import warn
+
+    if _local_volume(base):
+        return True
+    warn("%s is not on a volume this code can vouch for, so no window's "
+         "databases are swept here: a lock means nothing across a share"
+         % base)
+    return False
+
+
+def _may_take(base, name, own, keep=False):
     """Whether a set may be removed, asked at the moment of the removal.
 
     One question for both sweeps, and the only one either of them is allowed to
     remove on. Age is not in it: age says how long a set has been quiet, never
     whose it is.
+
+    Returns (answer, handle). With keep=True the handle is the window lock,
+    still held, and the caller MUST keep it until the removal is finished and
+    then close it. Releasing it before the rmtree would leave exactly the gap
+    this check exists to close. With keep=False the handle is None and nothing
+    is held, which is what a first pass over a list wants.
+
+    A set with a lock is decided by the lock, and a set without one by its
+    process group. That second path is not a weaker check kept for neatness: it
+    is every window that started before locks existed, and taking it away would
+    remove today's protection from them instead of adding to it.
     """
     path = os.path.join(base, name)
     # A link is never followed: isdir says yes for a link to a directory, and
     # rmtree then refuses the link while ignore_errors hides the refusal.
     if path == own or os.path.islink(path) or not os.path.isdir(path):
-        return False
-    return _confirmed_gone(name) is not None
+        return False, None
+
+    empty, handle = _nobody_inside(path)
+    if empty is False:
+        return False, None
+    if empty is True:
+        if not keep:
+            os.close(handle)
+            handle = None
+        return True, handle
+
+    # No lock file: an older window, judged the way it always was.
+    if _confirmed_gone(name) is None:
+        return False, None
+    return True, None
 
 
 def _sweep_for_room(base, own):
@@ -381,7 +578,7 @@ def _sweep_for_room(base, own):
         # An unparseable name was let through too, because ValueError shared a
         # branch with ProcessLookupError. "pgid-abc" is not a dead group, it is
         # a name this code does not understand, and the two must not end alike.
-        if not _may_take(base, name, own):
+        if not _may_take(base, name, own)[0]:
             continue
         when = newest(path)
         if when is not None:
@@ -396,9 +593,17 @@ def _sweep_for_room(base, own):
         # list was built before the sort and before every earlier removal, and
         # a group number freed back then can belong to a process that started
         # since. A set is taken on a check that is current, or it is not taken.
-        if not _may_take(base, os.path.basename(path), own):
+        allowed, held = _may_take(base, os.path.basename(path), own, keep=True)
+        if not allowed:
             continue
-        shutil.rmtree(path, ignore_errors=True)
+        # The lock is held THROUGH the removal and closed after it. A window
+        # cannot start in this set while the rmtree runs, which is the whole
+        # point of taking it rather than only asking.
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+        finally:
+            if held is not None:
+                os.close(held)
         warn("  took %s - that window rebuilds its index when it next starts"
              % os.path.basename(path))
         free = _free_gb(base)
@@ -461,7 +666,7 @@ def _sweep_dead_windows(base, own):
         # about. Age never says whose a set is.
         #
         # So the question comes first now, for every way out of this loop.
-        if not _may_take(base, name, own):
+        if not _may_take(base, name, own)[0]:
             continue
         idle = untouched(path)
         if idle is None:
@@ -475,9 +680,14 @@ def _sweep_dead_windows(base, own):
         # time, and a group number freed before it can belong to a process that
         # started during it. A set is taken on a check that is current, or it
         # is not taken.
-        if not _may_take(base, name, own):
+        allowed, held = _may_take(base, name, own, keep=True)
+        if not allowed:
             continue
-        shutil.rmtree(path, ignore_errors=True)
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+        finally:
+            if held is not None:
+                os.close(held)
 
 
 def _repair_rollout_paths(directory, canonical):

@@ -572,3 +572,100 @@ print(json.dumps({
   assert.equal(got.asked, 2, "the group is checked when listed and again when taken");
   assert.equal(got.dead, true, "a set whose group came back is left where it is");
 });
+
+// The age branch of _sweep_dead_windows ran rmtree before the process group was
+// ever checked, so a window that is RUNNING but has written nothing for five
+// days lost its databases underneath itself. Found by finik/pm, 22 December,
+// reading the backport diff.
+test("a live window keeps its databases however long it has been quiet", async (t) => {
+  const base = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = ${JSON.stringify(base)}
+
+def make(name, age):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    f = os.path.join(path, "logs_2.sqlite")
+    open(f, "w").write("x")
+    then = time.time() - age
+    os.utime(f, (then, then)); os.utime(path, (then, then))
+    return path
+
+old = codex_db.SWEEP_OLD_S + 86400
+
+# A group that really is alive, with a set nobody has written for six days.
+busy = subprocess.Popen(["sleep", "30"], start_new_session=True)
+alive = make("pgid-%d" % busy.pid, old)
+
+# A dead group of the same age, to show the sweep did run.
+gone = subprocess.Popen(["sleep", "30"], start_new_session=True)
+dead_pid = gone.pid
+gone.kill(); gone.wait()
+dead = make("pgid-%d" % dead_pid, old)
+
+try:
+    codex_db._sweep_dead_windows(base, os.path.join(base, "pgid-1"))
+finally:
+    busy.terminate()
+    busy.wait()
+
+print(json.dumps({"alive": os.path.isdir(alive), "dead": os.path.isdir(dead)}))
+`);
+  const got = JSON.parse(out);
+  assert.equal(got.alive, true,
+               "a running window's set is not taken by age: age never says whose it is");
+  assert.equal(got.dead, false, "and a gone group's set still goes, so the sweep did run");
+});
+
+// A name is not a number because int() can read it. "pgid-007" and "pgid-+5"
+// are five and seven to int() and names this code did not write; "pgid-0" is
+// OUR OWN group, which always exists; and a number past pid_t raises
+// OverflowError, which is not an OSError and would have left this sweep
+// through the top, taking the window's start with it.
+test("only a canonical positive group number is a group at all", async (t) => {
+  const base = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = ${JSON.stringify(base)}
+
+def make(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    f = os.path.join(path, "logs_2.sqlite")
+    open(f, "w").write("x")
+    then = time.time() - (codex_db.SWEEP_OLD_S + 86400)
+    os.utime(f, (then, then)); os.utime(path, (then, then))
+    return name
+
+odd = [make(n) for n in ("pgid-007", "pgid-+5", "pgid-0", "pgid--1", "pgid-5 ",
+                         "pgid-99999999999999999999", "pgid-", "pgid-abc")]
+
+gone = subprocess.Popen(["sleep", "30"], start_new_session=True)
+dead_pid = gone.pid
+gone.kill(); gone.wait()
+dead = make("pgid-%d" % dead_pid)
+
+raised = None
+try:
+    codex_db._sweep_dead_windows(base, os.path.join(base, "pgid-1"))
+    codex_db._sweep_for_room(base, os.path.join(base, "pgid-1"))
+except BaseException as exc:
+    raised = "%s: %s" % (type(exc).__name__, exc)
+
+print(json.dumps({
+    "raised": raised,
+    "kept": sorted(n for n in odd if os.path.isdir(os.path.join(base, n))),
+    "odd": sorted(odd),
+    "dead": os.path.isdir(os.path.join(base, dead)),
+}))
+`);
+  const got = JSON.parse(out);
+  assert.equal(got.raised, null, "a number past pid_t must not leave the sweep");
+  assert.deepEqual(got.kept, got.odd, "every name this code cannot vouch for is kept");
+  assert.equal(got.dead, false, "the one real dead group still goes");
+});

@@ -28,8 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `broker box build --claude <v> --codex <v>` overrides these.
 # Pinned rather than floating: an image whose harness version changes between
 # builds is an image you cannot reproduce a bug in. Raise them deliberately.
-ARG CLAUDE_VERSION=2.1.346
-ARG CODEX_VERSION=0.177.1
+ARG CLAUDE_VERSION=2.1.357
+ARG CODEX_VERSION=0.180.0
 # bun is a project dependency, not a harness one: repositories pin it in
 # "packageManager", and without it `bun install` and every script that shells out
 # to it fails inside the box while working fine outside.
@@ -46,7 +46,7 @@ ARG BUN_VERSION=1.4.4
 # a sync that copied the host's number here used to break the build outright —
 # "No matching version found for opencode-ai@2.4.2" — and took the base image
 # with it. Installed below, beside the other release binaries.
-ARG OPENCODE_VERSION=2.4.2
+ARG OPENCODE_VERSION=2.6.7
 RUN npm install -g --no-fund --no-audit \
       "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
       "@openai/codex@${CODEX_VERSION}" \
@@ -81,7 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # agy ships platform archives rather than an npm package, so it comes from its
 # own release. gh and glab are here because work that ends in a pull or merge
 # request should not have to leave the box to finish.
-ARG AGY_VERSION=1.5.30
+ARG AGY_VERSION=1.6.3
 ARG GH_VERSION=2.103.3
 ARG GLAB_VERSION=1.128.0
 ARG GITLEAKS_VERSION=8.30.1
@@ -151,7 +151,7 @@ RUN npm install -g --no-fund --no-audit playwright@${PLAYWRIGHT_VERSION} \
 # The repository has no release tags, but every commit raises the version in
 # pyproject.toml, so the commit that first declared this version is the one the
 # machine reports. Installed outside $HOME for the same reason as the browsers.
-ARG MEDULLA_VERSION=4.98.12
+ARG MEDULLA_VERSION=4.98.14
 RUN set -eux; \
     git clone -q https://github.com/skopanev/medulla.git /tmp/medulla; \
     commit="$(git -C /tmp/medulla log --format=%H -G "^version = \"${MEDULLA_VERSION}\"\$" -- pyproject.toml | tail -1)"; \

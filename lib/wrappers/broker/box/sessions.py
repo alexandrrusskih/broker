@@ -12,7 +12,7 @@ import stat
 import uuid
 
 from .. import config
-from .paths import expand, home_dir
+from .paths import expand, history_key, home_dir
 
 
 SESSION_ID = re.compile(
@@ -90,7 +90,7 @@ def _session_path(provider, session, workdir, env=None):
     home_env = getattr(provider, "HOME_ENV", None)
     config = (env or {}).get(home_env) if home_env and home_env != "HOME" else None
     fields = {
-        "key": workdir.replace(os.sep, "-"),
+        "key": history_key(workdir),
         "home": home_dir(),
         "config": config or expand(getattr(provider, "CANONICAL_HOME", "~")),
     }

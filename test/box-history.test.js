@@ -11,9 +11,10 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { temp, engine } = require("./helpers");
 
-function command(dir, profile) {
+function command(dir, profile, cwd = dir) {
   const out = engine(`
-import json
+import json, os
+os.chdir(${JSON.stringify(cwd)})
 from broker import box
 from broker.box import boxes, mcp, run, sync
 from broker.providers import claude
@@ -98,4 +99,33 @@ test("nothing is covered when the harness has no history to cover", async (t) =>
   const cmd = command(dir, { rw: [project] });
   assert.ok(!tmpfs(cmd).includes(path.join(dir, ".claude", "projects")),
             "a tree that does not exist is not covered");
+});
+
+test("a box over a parent directory keeps the history of the project it starts in", async (t) => {
+  const dir = await temp(t);
+  const parent = path.join(dir, "Projects");
+  const project = path.join(parent, "anki");
+  const history = path.join(dir, ".claude", "projects");
+  const mine = path.join(history, project.replace(/[^A-Za-z0-9]/g, "-"));
+  const sibling = path.join(history, path.join(parent, "other").replace(/[^A-Za-z0-9]/g, "-"));
+  await fs.mkdir(project, { recursive: true });
+  await fs.mkdir(mine, { recursive: true });
+  await fs.mkdir(sibling, { recursive: true });
+
+  const cmd = command(dir, { rw: [parent] }, project);
+  assert.equal(cmd[cmd.indexOf("-w") + 1], project, "the box starts in the project");
+  assert.ok(binds(cmd).includes(mine), "so --resume finds the session, and a new one is kept");
+  assert.ok(!binds(cmd).includes(sibling), "and a sibling project is still not reachable");
+});
+
+test("a dot in the path becomes a dash, as the harness writes it", async (t) => {
+  const dir = await temp(t);
+  const project = path.join(dir, "repo", ".worktrees", "fix.one");
+  await fs.mkdir(project, { recursive: true });
+  await fs.mkdir(path.join(dir, ".claude", "projects"), { recursive: true });
+
+  const own = binds(command(dir, { rw: [project] }, project))
+    .filter((p) => p.startsWith(path.join(dir, ".claude", "projects") + path.sep));
+  assert.equal(own.length, 1, "one mount, though the project is also the start directory");
+  assert.ok(own[0].endsWith("-repo--worktrees-fix-one"), own[0]);
 });

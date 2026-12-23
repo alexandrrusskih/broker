@@ -49,9 +49,8 @@ BOX_HOME = ("~/.claude", "~/.claude.json")
 # one that took it was launchd, so the kernel panicked.
 #
 # A box has no use for any of it but its own. The session key is the working
-# directory with the separators turned into dashes, so a box can only resume a
-# project it actually mounts; the other 3137 are unreachable inside it by
-# construction. Narrowing costs nothing and is not a trade.
+# directory (paths.history_key), so a box needs the history of what it mounts
+# and of the directory it starts in, which may be a project below a mount.
 BOX_HOME_PRIVATE = ("~/.claude/projects",)
 # The account's own token never travels: it arrives in the environment from the
 # broker (CREDENTIALS = "env") and is never written to disk here at all.

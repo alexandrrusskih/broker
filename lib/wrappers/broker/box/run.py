@@ -13,8 +13,8 @@ from . import (browser, clones, environ, extras, harness, hc, herdr, http_mcp, m
                nested,
                report, shim)
 from .mcp import HOST_GATEWAY
-from .paths import (USUAL_BINS, _bind, _empty_dir, _mount, _paths, expand, home_dir,
-                    which)
+from .paths import (USUAL_BINS, _bind, _empty_dir, _mount, _paths, expand, history_key,
+                    home_dir, which)
 
 
 def _must_exist(name, host):
@@ -234,9 +234,9 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
                                         projects, claimed, inherited, workdir))
 
     # After every home is mounted, because it narrows one of them.
-    cmd += _private_history(provider, projects)
+    cmd += _private_history(provider, projects, workdir)
     for other, _ in companions:
-        cmd += _unclaimed(cmd, _private_history(other, projects))
+        cmd += _unclaimed(cmd, _private_history(other, projects, workdir))
 
     for variable, value in sorted(inherited.items()):
         cmd += ["-e", "%s=%s" % (variable, value)]
@@ -355,7 +355,7 @@ def command(provider, name, profile, argv, env, remote=False, companions=()):
 # storm; a memory ceiling does something different - it turns a box that needs
 # more into a box that is killed, and a build that would have finished slowly
 # does not finish at all. That is the owner's call per box, not a default.
-def _private_history(provider, projects):
+def _private_history(provider, projects, workdir):
     """Give the box its OWN session history and none of anybody else's.
 
     A harness may name part of its home that must not travel whole. The whole
@@ -363,6 +363,13 @@ def _private_history(provider, projects):
     tmpfs - empty, writable, the container's own - and then mounts the box's own
     projects back on top of it. Docker orders mounts by the depth of their
     target, so the deeper ones win wherever they overlap.
+
+    Its own is what it mounts AND where it starts. A box given a parent
+    directory starts in one project under it, and the harness files that
+    session under the project, not under the parent. With the parent's history
+    alone, --resume found nothing, and a new session was written to the tmpfs
+    and lost with the container. Measured on mini, 23 December: a box over
+    /Volumes/hdd/Projects, a session in Projects/anki, "No conversation found".
 
     Writable, not read-only, and that is the opposite of what 'exclude' does.
     The reason is what happens on a miss: a box that starts a session in some
@@ -381,10 +388,10 @@ def _private_history(provider, projects):
             continue
         args += ["--tmpfs", "%s:uid=%d,gid=%d,mode=0700,exec"
                  % (host, os.getuid(), os.getgid())]
-        for target in projects:
-            # The key a harness files a session under: the working directory
-            # with the separators turned into dashes.
-            own = os.path.join(host, os.path.realpath(target).replace(os.sep, "-"))
+        # By key, not by path: two paths can share one, and docker refuses a
+        # container that names a mount point twice.
+        for key in dict.fromkeys(history_key(p) for p in projects + [workdir]):
+            own = os.path.join(host, key)
             # Made now when it is missing, so the first session in a new
             # project is kept instead of living on the tmpfs and vanishing.
             try:

@@ -79,6 +79,16 @@ def which(name):
             part for part in (os.environ.get("PATH"), os.path.dirname(found)) if part)
     return found
 
+def history_key(workdir):
+    """The directory name claude files a working directory's sessions under.
+
+    Every character outside A-Z, a-z and 0-9 becomes a dash, not the separators
+    alone: ~/.local is filed as -Users-me--local. Replacing only the slash named
+    a directory the harness never opens for any path with a dot in it.
+    """
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(workdir))
+
+
 def window_key():
     """What tells one window from another, for paths that must not be shared.
 

@@ -44,7 +44,7 @@ def cmd_delete_auth(cfg, provider, args):
     for path in dropped:
         warn("removed its credentials: %s" % path)
 
-    home = profile.profile_dir(provider, account)
+    home = profile.own_dir(provider, account)
     if getattr(provider, "CREDENTIALS", "file") != "env" and os.path.isdir(home):
         warn("its profile is kept: %s   (it holds this account's history)" % home)
     return 0
@@ -57,11 +57,19 @@ def drop_credentials(provider, account):
     profile — and for agy that is the REAL refresh token, so "deleted" meant
     deleted in one place only. History stays: it is the reason the profile
     survives at all.
+
+    An explicit home from the environment is one directory for every account.
+    Inside a running session it is the profile of THAT session's account, so it
+    is named and never cleaned.
     """
     removed = []
     candidates = [credentials.cache_path(provider, account)]
     if getattr(provider, "CREDENTIALS", "file") != "env":
-        candidates.append(os.path.join(profile.profile_dir(provider, account), provider.AUTH_NAME))
+        own = profile.own_dir(provider, account)
+        candidates.append(os.path.join(own, provider.AUTH_NAME))
+        explicit = profile.profile_dir(provider, account)
+        if os.path.realpath(explicit) != os.path.realpath(own):
+            warn("not touched: %s - if it holds this account's login, clean it by hand" % explicit)
     for path in candidates:
         if not os.path.isfile(path):
             continue

@@ -17,6 +17,11 @@ def profile_dir(provider, account):
     explicit = env_name and os.environ.get(env_name)
     if explicit:
         return os.path.expanduser(explicit)
+    return own_dir(provider, account)
+
+
+def own_dir(provider, account):
+    """The directory that belongs to this account alone, whatever the environment says."""
     base = getattr(provider, "PROFILE_BASE", None) or provider.CANONICAL_HOME
     return "%s-%s" % (base, account)
 

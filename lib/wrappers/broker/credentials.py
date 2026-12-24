@@ -97,6 +97,10 @@ def _jwt_expiry(value):
     return expiry if isinstance(expiry, (int, float)) else None
 
 
+def _fallback_dir():
+    return os.path.join(os.environ.get("TMPDIR", "/tmp"), "broker-cache-%d" % os.getuid())
+
+
 def _cache_dir():
     """Where cached credentials go.
 
@@ -111,7 +115,7 @@ def _cache_dir():
             return preferred
     except OSError:
         pass
-    fallback = os.path.join(os.environ.get("TMPDIR", "/tmp"), "broker-cache-%d" % os.getuid())
+    fallback = _fallback_dir()
     os.makedirs(fallback, mode=0o700, exist_ok=True)
     return fallback
 
@@ -121,6 +125,12 @@ CACHE_DIR = config.CACHE_DIR
 
 def cache_path(provider, account):
     return os.path.join(_cache_dir(), "%s-%s.json" % (provider.NAME, account))
+
+
+def cache_paths(provider, account):
+    """Both places a cached answer may sit in, whichever is in use now."""
+    return [os.path.join(place, "%s-%s.json" % (provider.NAME, account))
+            for place in (config.CACHE_DIR, _fallback_dir())]
 
 
 def write_cache(provider, account, auth):

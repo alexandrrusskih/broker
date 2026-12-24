@@ -1,10 +1,13 @@
 """Deleting an account: in the broker, and on this machine."""
 
 import os
+import re
 import sys
 
 from . import api, credentials, profile
 from .out import die, warn
+
+UNTOUCHED = "not touched: %s - if it holds this account's login, clean it by hand"
 
 
 def cmd_delete_auth(cfg, provider, args):
@@ -40,14 +43,34 @@ def cmd_delete_auth(cfg, provider, args):
         warn("%s was not in the broker" % account)
     warn("%s deleted from the broker" % account)
 
-    dropped = drop_credentials(provider, account)
-    for path in dropped:
+    removed, failed = drop_credentials(provider, account)
+    for path in removed:
         warn("removed its credentials: %s" % path)
+    for why in failed:
+        warn("its credentials may still be here: %s" % why)
 
+    if not _one_name(account):
+        return 1  # its profile path would name somebody else's directory
     home = profile.own_dir(provider, account)
     if getattr(provider, "CREDENTIALS", "file") != "env" and os.path.isdir(home):
         warn("its profile is kept: %s   (it holds this account's history)" % home)
-    return 0
+    return 1 if failed else 0
+
+
+def _one_name(account):
+    return not re.search(r"[/\0]", account)
+
+
+def _absent(path):
+    """Known to be missing. A read-only mount answers EROFS to a removal even
+    where there is nothing to remove, so that error alone does not say."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def drop_credentials(provider, account):
@@ -58,24 +81,35 @@ def drop_credentials(provider, account):
     deleted in one place only. History stays: it is the reason the profile
     survives at all.
 
+    Returns what was removed, and what may still be here and why.
+
     An explicit home from the environment is one directory for every account.
     Inside a running session it is the profile of THAT session's account, so it
     is named and never cleaned.
     """
     removed = []
-    candidates = [credentials.cache_path(provider, account)]
+    failed = []
+    # The broker stores any name, and here it becomes part of a path: one with a
+    # separator in it would reach files of somebody else. Anything else is
+    # allowed, because `broker seed` takes names like alice@example.com.
+    if not _one_name(account):
+        explicit = os.environ.get(getattr(provider, "PROFILE_ENV", provider.HOME_ENV) or "")
+        if explicit and getattr(provider, "CREDENTIALS", "file") != "env":
+            warn(UNTOUCHED % explicit)
+        return removed, ["'%s' has a path separator in it, so no local file was looked for" % account]
+    candidates = credentials.cache_paths(provider, account)
     if getattr(provider, "CREDENTIALS", "file") != "env":
         own = profile.own_dir(provider, account)
         candidates.append(os.path.join(own, provider.AUTH_NAME))
         explicit = profile.profile_dir(provider, account)
         if os.path.realpath(explicit) != os.path.realpath(own):
-            warn("not touched: %s - if it holds this account's login, clean it by hand" % explicit)
+            warn(UNTOUCHED % explicit)
     for path in candidates:
-        if not os.path.isfile(path):
-            continue
+        # No look first: isfile() says "no" for a file it may not see as well.
         try:
             os.remove(path)
             removed.append(path)
         except OSError as exc:
-            warn("could not remove %s: %s" % (path, exc))
-    return removed
+            if not _absent(path):
+                failed.append("%s: %s" % (path, exc))
+    return removed, failed

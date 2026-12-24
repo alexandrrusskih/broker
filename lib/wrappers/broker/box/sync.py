@@ -38,8 +38,6 @@ class _StoreLock:
         self.handle = None
 
     def __enter__(self):
-        import fcntl
-
         try:
             os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
             self.handle = open(self.path, "a+")

@@ -4,9 +4,6 @@ read its limits, and how an account is logged in.
 Everything else in the package is provider-agnostic and works off this table.
 """
 
-import calendar
-import datetime
-import json
 import os
 
 from .. import config
@@ -172,21 +169,3 @@ def login_cmd(_device):
     on the profile has its token. Quit it (Ctrl-C) once signed in.
     """
     return [BIN]
-
-
-def read_local_auth(home):
-    """The token file agy wrote after an interactive login, as the broker wants it."""
-    try:
-        with open(os.path.join(home, AUTH_NAME)) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
-
-
-# Kept so the seed path can report a real expiry rather than guessing.
-def expiry_epoch(auth):
-    token = (auth or {}).get("token") or {}
-    seconds = agy_usage._reset_seconds(token.get("expiry"))
-    if seconds is None:
-        return 0
-    return int(calendar.timegm(datetime.datetime.utcnow().utctimetuple()) + seconds) * 1000

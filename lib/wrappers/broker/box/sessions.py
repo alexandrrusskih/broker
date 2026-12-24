@@ -8,10 +8,8 @@ machinery around it does not need to know how any of that is worked out.
 import glob as globmodule
 import os
 import re
-import stat
 import uuid
 
-from .. import config
 from .paths import expand, history_key, home_dir
 
 
@@ -47,10 +45,6 @@ def _pin_session(provider, argv):
         return (value if SESSION_ID.match(value) else None), argv
     chosen = str(uuid.uuid4())
     return chosen, [flag[0], flag[1] % chosen, *argv]
-def _created(path):
-    """When this file came into being, where the filesystem records it."""
-    stat = os.stat(path)
-    return getattr(stat, "st_birthtime", stat.st_ctime)
 def _session_id(path):
     """The id a harness gave this session, however it spells the filename."""
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -85,7 +79,6 @@ def _session_path(provider, session, workdir, env=None):
     pattern = getattr(provider, "SESSION_GLOB", None)
     if not (pattern and session):
         return None
-    import glob as globmodule
 
     home_env = getattr(provider, "HOME_ENV", None)
     config = (env or {}).get(home_env) if home_env and home_env != "HOME" else None

@@ -12,7 +12,6 @@ import subprocess
 import sys
 import time
 
-from .. import config
 from ..out import warn
 from .paths import expand
 

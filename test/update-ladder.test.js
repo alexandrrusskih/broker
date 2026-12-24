@@ -5,7 +5,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { root, temp, engine } = require("./helpers");
+const { temp, engine } = require("./helpers");
 
 const stubs = async (t, names) => {
   const dir = await temp(t);

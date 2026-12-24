@@ -259,7 +259,6 @@ def _sweep_for_room(base, own):
     index having been lost.
     """
     import shutil
-    import time
 
     floor = _room_floor()
     if floor <= 0:

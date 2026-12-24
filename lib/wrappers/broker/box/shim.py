@@ -5,7 +5,6 @@ import json
 import os
 import re
 import socket
-import stat
 
 from .. import config
 from ..out import warn
@@ -289,7 +288,6 @@ def _write_shim(provider, name, live):
     clue was that it had been fine until somebody opened another box. Which is
     exactly what it looks like when a bridge "randomly" drops.
     """
-    from .paths import window_key
 
     directory = os.path.join(config.CONFIG_DIR, "box", "shims", provider.NAME)
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -454,7 +452,6 @@ def _write_shim_many(provider, target, routes):
     what it stands in for, and still carries the window key for the reason
     _write_shim gives.
     """
-    from .paths import window_key
 
     directory = os.path.join(config.CONFIG_DIR, "box", "shims", provider.NAME)
     os.makedirs(directory, mode=0o700, exist_ok=True)

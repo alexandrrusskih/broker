@@ -6,7 +6,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
-const net = require("node:net");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { root, temp } = require("./helpers");

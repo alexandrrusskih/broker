@@ -2,9 +2,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
-const os = require("node:os");
 const path = require("node:path");
-const { root, temp, engine } = require("./helpers");
+const { temp, engine } = require("./helpers");
 
 test("the links to the machine's databases are taken out of a profile", async (t) => {
   const dir = await temp(t);

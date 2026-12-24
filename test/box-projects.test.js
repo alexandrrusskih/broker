@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { root, temp, engine } = require("./helpers");
+const { temp, engine } = require("./helpers");
 
 test("an explicit path in a box resolves symlinks too, so it cannot key a second database", async (t) => {
   const dir = await temp(t);

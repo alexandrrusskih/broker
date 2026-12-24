@@ -184,7 +184,6 @@ REAL_BIN = REAL_BINS[0]
 # limit? `count_tokens` says both, costs no quota, and returns 429 exactly when
 # the account has run out.
 USAGE_URL = "https://api.anthropic.com/v1/messages/count_tokens"
-PROBE_MODEL = "claude-sonnet-4-6"
 
 # Anything about the installation or the login itself, plus purely local
 # questions that must work with no broker and no network.
@@ -247,8 +246,3 @@ def login_env(env):
 def login_cmd(_device):
     """Mint a year-long token; it is printed at the end of the flow."""
     return [BIN, "setup-token"]
-
-
-def read_local_auth(_home):
-    """No local auth file to read: the token lives in the broker."""
-    return None

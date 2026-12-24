@@ -114,7 +114,6 @@ test("a listener that dies does not remove the record of the one that replaced i
 
 test("a stale record is not handed out, even when its pid is alive again", async (t) => {
   const dir = await temp(t);
-  const env = clean(dir);
   const statePath = path.join(dir, ".config", "broker", "box", "mcp", "probe.json");
   await fs.mkdir(path.dirname(statePath), { recursive: true });
 

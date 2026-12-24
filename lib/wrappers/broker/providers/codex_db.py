@@ -9,6 +9,7 @@ declares it, and the provider module imports this one.
 import os
 import re
 import sqlite3
+import sys
 
 
 def session_error(path):
@@ -75,6 +76,8 @@ def session_error(path):
 # not a sixth of the way through. The same mistake filled the big disk with 39
 # GB in 52 directories, because over there every copy is a real one.
 SQLITE_ENV = "CODEX_SQLITE_HOME"
+
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 #
 # Under broker-box rather than broker: `broker remove` deletes ~/.cache/broker
 # whole, and taking the indexes with it would buy back every slow start we just
@@ -164,7 +167,7 @@ def harness_env(env, canonical, home_env):
     # Not forced: someone who set it meant it.
     if env.get(SQLITE_ENV):
         _share_threads(env[SQLITE_ENV], canonical)
-        _repair_rollout_paths(env[SQLITE_ENV], canonical)
+        _repair_rollout_paths(env[SQLITE_ENV], canonical, sys.argv[1:])
         return
     base = SQLITE_BASE
     _warn_if_other_volume(base, canonical)
@@ -182,7 +185,7 @@ def harness_env(env, canonical, home_env):
         _seed_databases(own, canonical)
     env[SQLITE_ENV] = own
     _share_threads(own, canonical)
-    _repair_rollout_paths(own, canonical)
+    _repair_rollout_paths(own, canonical, sys.argv[1:])
 
 
 
@@ -388,14 +391,34 @@ def _sweep_dead_windows(base, own):
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _repair_rollout_paths(directory, canonical):
+def _may_open(argv):
+    """Which sessions this command line can open: SQL for the rows, and values.
+
+    Every row the repair rewrites is a private page in this window's clone, and
+    a row carries the whole first message, so the repair is not free. Measured
+    on finik, 24 December: 9,169 rows had a dead path, 1.07 GB of them, and
+    each new window rewrote them all. 9,168 were `codex exec` runs of the
+    fleet, which the session picker does not list. One was a person's.
+
+    So: every session the picker lists, and any session named here by id. The
+    two command lines that choose among exec runs by themselves get them all.
+    """
+    if "--include-non-interactive" in argv or ("exec" in argv and "--last" in argv):
+        return "1", []
+    named = sorted({found.lower() for word in argv for found in SESSION_ID.findall(word)})
+    return ("(source IS NULL OR source != 'exec' OR id IN (%s))"
+            % ", ".join("?" * len(named))), named
+
+
+def _repair_rollout_paths(directory, canonical, argv=()):
     """Replace dead session paths in this window's index with shared files.
 
     An old database seed indexed the shared sessions while CODEX_HOME pointed
     at a temporary probe. The files survived in ~/.codex/sessions, but its
     rollout_path rows still name the deleted probe, so Codex cannot resume by
     ID. Repair only rows whose old path is gone and whose exact session file
-    exists under the canonical shared directory.
+    exists under the canonical shared directory — and only rows this command
+    line can open, see _may_open.
     """
     import sqlite3
     from pathlib import Path
@@ -407,9 +430,14 @@ def _repair_rollout_paths(directory, canonical):
     try:
         with sqlite3.connect(database, timeout=2) as connection:
             fixes = []
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
+            # An index from before the harness recorded where a session came
+            # from cannot tell the two kinds apart, so it gets them all.
+            wanted, named = _may_open(argv) if "source" in columns else ("1", [])
             for session_id, old in connection.execute(
-                "SELECT id, rollout_path FROM threads WHERE rollout_path IS NOT NULL"
-            ):
+                "SELECT id, rollout_path FROM threads "
+                "WHERE rollout_path IS NOT NULL AND " + wanted, named
+            ).fetchall():
                 if not old or os.path.isfile(old):
                     continue
                 parts = Path(old).parts

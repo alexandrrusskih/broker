@@ -243,6 +243,60 @@ print(json.dumps({
                   "the set is not separated per process, and the cost of doing so is why");
 });
 
+// The case the test above does NOT cover, and the one that actually happened.
+//
+// That test sets HERDR_WORKSPACE_ID before it asserts "not the process group".
+// With a workspace id the key never COULD be the group, so the assertion holds
+// and guards nothing. The expensive case is the one with no pane AND no
+// workspace id AND no agentbus home, where identity_key() returns "" and
+// window_key() falls back to the group. Measured on finik, 19 December: six
+// codex processes with no identity, six sets, each holding its own copy of a
+// 26 GB thread_history_1.sqlite. Sampling 128 blocks of each with
+// F_LOG2PHYS_EXT found 0 shared with the canonical file, so those copies were
+// 214 GiB of real disk, not clones. A clone is free only until something
+// writes, and SQLite in WAL rewrites pages across the whole file.
+//
+// So this test pins the fallback itself. It is the hazard's trigger, and it
+// must not change without someone deciding that it should.
+test("with no identity at all the set IS the process group, which is what costs", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os
+from broker import mcpbridge
+from broker.box import paths
+from broker.providers import codex_db
+
+# Every variable identity_key reads, gone. This is a codex started outside
+# herdr: no pane, no workspace, no bus.
+for name in mcpbridge.IDENTITY_ENV:
+    os.environ.pop(name, None)
+bare_identity = mcpbridge.identity_key()
+bare_window = paths.window_key()
+bare_db = codex_db._db_key()
+
+# One variable is enough to leave the fallback, and that is the cheap way out.
+os.environ["HERDR_WORKSPACE_ID"] = "w-shared"
+named_db = codex_db._db_key()
+
+print(json.dumps({
+    "bare_identity": bare_identity,
+    "bare_window": bare_window,
+    "bare_db": bare_db,
+    "group": "pgid-%d" % os.getpgrp(),
+    "named_db": named_db,
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.bare_identity, "", "with none of those variables there is no identity");
+  assert.equal(got.bare_window, got.group,
+               "and then the window IS the process group, by the fallback in window_key");
+  assert.equal(got.bare_db, got.group,
+               "so the database set is per PROCESS: six processes, six copies of 26 GB");
+  // The way out, so the fix is pinned next to the defect it fixes.
+  assert.notEqual(got.named_db, got.group,
+                  "one shared workspace id collapses those sets into one");
+});
+
 test("a file the harness will not open through a link gets a second name instead", async (t) => {
   const dir = await temp(t);
   const canonical = path.join(dir, ".codex");
@@ -353,4 +407,318 @@ print(json.dumps(["714c2ed4", "pgid-%d" % dead, codex_db.SWEEP_OLD_S]))
             "a pane's history is the only copy of that window and is not swept by age");
   assert.ok(!left.includes(deadSet),
             "a set whose process group is gone still goes, so growth stays bounded");
+});
+
+// Which sets the floor-triggered sweep may take, and which it must never touch.
+//
+// _sweep_for_room checked the process group for a "pgid-" name and let every
+// OTHER name reach the candidate list unchecked. The canonical set is such a
+// name, and it is the file every window clones FROM: taking it frees nothing in
+// the clones and costs the next start a rebuild from every rollout on disk.
+// Measured on finik, 20 December: twelve sets at the time, the canonical one
+// the largest, and the floor about to be crossed by short runs that nothing was
+// collecting. Nothing caught this, because nothing tested it.
+test("the floor sweep takes only a pgid set whose group is confirmed gone", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+# This window's own set. Excluded by name, and that already worked.
+own = mkset("pgid-%d" % os.getpgrp())
+
+# A group that really is gone: start one in its own group, let it exit, reap it.
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+dead = mkset("pgid-%d" % done.pid)
+
+# A group that really is alive, and is not ours.
+busy = subprocess.Popen(["sleep", "30"], start_new_session=True)
+alive = mkset("pgid-%d" % busy.pid)
+
+# The canonical set: a digest, not a group. This is the one that was unprotected.
+canonical = mkset("30d9d867")
+# A name this code cannot parse. Not a dead group - an unknown.
+unknown = mkset("pgid-abc")
+
+# Put the floor above any real free space, so the sweep actually runs and keeps
+# going: it stops only when free >= floor, which here never happens.
+os.environ["BROKER_CODEX_DB_FLOOR_GB"] = "999999999"
+try:
+    codex_db._sweep_for_room(base, own)
+finally:
+    busy.terminate()
+    busy.wait()
+
+print(json.dumps({
+    "own": os.path.isdir(own),
+    "dead": os.path.isdir(dead),
+    "alive": os.path.isdir(alive),
+    "canonical": os.path.isdir(canonical),
+    "unknown": os.path.isdir(unknown),
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.dead, false, "a pgid set whose group is gone is what this sweep is for");
+  assert.equal(got.own, true, "this window's own set is never taken");
+  assert.equal(got.alive, true, "a group that still exists keeps its set");
+  // The two the old code would have taken.
+  assert.equal(got.canonical, true,
+               "the canonical set is not a window, and the clones do not survive its removal");
+  assert.equal(got.unknown, true,
+               "a name this code cannot check is kept, because unknown is not the same as gone");
+});
+
+// A set reached through a link is not this sweep's to take. os.path.isdir says
+// yes for a link to a directory, so the old shape let one into the candidate
+// list; rmtree then refuses a symlink, the error is ignored, and the sweep
+// announces a removal that did not happen while the free space never moves.
+test("the floor sweep does not follow a link out of the pool", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+from broker import out
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+outside = os.path.join(${JSON.stringify(dir)}, "elsewhere")
+os.makedirs(outside)
+with open(os.path.join(outside, "thread_history_1.sqlite"), "w") as fh:
+    fh.write("x")
+
+own = os.path.join(base, "pgid-%d" % os.getpgrp())
+os.makedirs(own)
+
+# A link named exactly like a group that really is gone.
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+link = os.path.join(base, "pgid-%d" % done.pid)
+os.symlink(outside, link)
+
+said = []
+out.warn = lambda message: said.append(message)
+os.environ["BROKER_CODEX_DB_FLOOR_GB"] = "999999999"
+codex_db._sweep_for_room(base, own)
+
+print(json.dumps({
+    "link": os.path.islink(link),
+    "target": os.path.isfile(os.path.join(outside, "thread_history_1.sqlite")),
+    "took": [m for m in said if m.startswith("  took")],
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.link, true, "the link itself stays");
+  assert.equal(got.target, true, "and so does whatever it pointed at");
+  assert.deepEqual(got.took, [], "and the sweep claims no removal it did not make");
+});
+
+// The list is built before the sort and before every earlier removal, so the
+// answer that put a set on it is already old by the time the set is taken. A
+// group number is reused: the kernel hands it to a new process once the old one
+// is reaped. Asking once is asking about a moment that has passed.
+test("the floor sweep asks about the group again, immediately before it removes", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "thread_history_1.sqlite"), "w") as fh:
+        fh.write("x")
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp())
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+dead = mkset("pgid-%d" % done.pid)
+
+# Gone when the list was built, somebody's again by the time it is taken.
+real = codex_db._confirmed_gone
+asked = []
+
+def again(name):
+    asked.append(name)
+    return None if asked.count(name) > 1 else real(name)
+
+codex_db._confirmed_gone = again
+os.environ["BROKER_CODEX_DB_FLOOR_GB"] = "999999999"
+try:
+    codex_db._sweep_for_room(base, own)
+finally:
+    codex_db._confirmed_gone = real
+
+print(json.dumps({
+    "dead": os.path.isdir(dead),
+    "asked": asked.count(os.path.basename(dead)),
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.asked, 2, "the group is checked when listed and again when taken");
+  assert.equal(got.dead, true, "a set whose group came back is left where it is");
+});
+
+// The age branch of _sweep_dead_windows ran rmtree before the process group was
+// ever checked, so a window that is RUNNING but has written nothing for five
+// days lost its databases underneath itself. Found by finik/pm, 22 December,
+// reading the backport diff.
+test("a live window keeps its databases however long it has been quiet", async (t) => {
+  const base = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = ${JSON.stringify(base)}
+
+def make(name, age):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    f = os.path.join(path, "logs_2.sqlite")
+    open(f, "w").write("x")
+    then = time.time() - age
+    os.utime(f, (then, then)); os.utime(path, (then, then))
+    return path
+
+old = codex_db.SWEEP_OLD_S + 86400
+
+# A group that really is alive, with a set nobody has written for six days.
+busy = subprocess.Popen(["sleep", "30"], start_new_session=True)
+alive = make("pgid-%d" % busy.pid, old)
+
+# A dead group of the same age, to show the sweep did run.
+gone = subprocess.Popen(["sleep", "30"], start_new_session=True)
+dead_pid = gone.pid
+gone.kill(); gone.wait()
+dead = make("pgid-%d" % dead_pid, old)
+
+try:
+    codex_db._sweep_dead_windows(base, os.path.join(base, "pgid-1"))
+finally:
+    busy.terminate()
+    busy.wait()
+
+print(json.dumps({"alive": os.path.isdir(alive), "dead": os.path.isdir(dead)}))
+`);
+  const got = JSON.parse(out);
+  assert.equal(got.alive, true,
+               "a running window's set is not taken by age: age never says whose it is");
+  assert.equal(got.dead, false, "and a gone group's set still goes, so the sweep did run");
+});
+
+// A name is not a number because int() can read it. "pgid-007" and "pgid-+5"
+// are five and seven to int() and names this code did not write; "pgid-0" is
+// OUR OWN group, which always exists; and a number past pid_t raises
+// OverflowError, which is not an OSError and would have left this sweep
+// through the top, taking the window's start with it.
+test("only a canonical positive group number is a group at all", async (t) => {
+  const base = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = ${JSON.stringify(base)}
+
+def make(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    f = os.path.join(path, "logs_2.sqlite")
+    open(f, "w").write("x")
+    then = time.time() - (codex_db.SWEEP_OLD_S + 86400)
+    os.utime(f, (then, then)); os.utime(path, (then, then))
+    return name
+
+odd = [make(n) for n in ("pgid-007", "pgid-+5", "pgid-0", "pgid--1", "pgid-5 ",
+                         "pgid-99999999999999999999", "pgid-", "pgid-abc")]
+
+gone = subprocess.Popen(["sleep", "30"], start_new_session=True)
+dead_pid = gone.pid
+gone.kill(); gone.wait()
+dead = make("pgid-%d" % dead_pid)
+
+raised = None
+try:
+    codex_db._sweep_dead_windows(base, os.path.join(base, "pgid-1"))
+    codex_db._sweep_for_room(base, os.path.join(base, "pgid-1"))
+except BaseException as exc:
+    raised = "%s: %s" % (type(exc).__name__, exc)
+
+print(json.dumps({
+    "raised": raised,
+    "kept": sorted(n for n in odd if os.path.isdir(os.path.join(base, n))),
+    "odd": sorted(odd),
+    "dead": os.path.isdir(os.path.join(base, dead)),
+}))
+`);
+  const got = JSON.parse(out);
+  assert.equal(got.raised, null, "a number past pid_t must not leave the sweep");
+  assert.deepEqual(got.kept, got.odd, "every name this code cannot vouch for is kept");
+  assert.equal(got.dead, false, "the one real dead group still goes");
+});
+
+test("the age sweep asks about the group again, immediately before it removes", async (t) => {
+  const dir = await temp(t);
+  const out = engine(`
+import json, os, subprocess, time
+from broker.providers import codex_db
+
+base = os.path.join(${JSON.stringify(dir)}, "codex-db")
+os.makedirs(base)
+
+def mkset(name, age):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    inner = os.path.join(path, "thread_history_1.sqlite")
+    with open(inner, "w") as fh:
+        fh.write("x")
+    old = time.time() - age
+    os.utime(inner, (old, old))
+    os.utime(path, (old, old))
+    return path
+
+own = mkset("pgid-%d" % os.getpgrp(), 0)
+done = subprocess.Popen(["true"], start_new_session=True)
+done.wait()
+# Quiet for well past the ten minutes the branch waits for.
+dead = mkset("pgid-%d" % done.pid, codex_db.SWEEP_AFTER_S * 4)
+
+# Gone when the loop asked, somebody's again by the time it would remove. The
+# walk that measures age sits between those two moments.
+real = codex_db._confirmed_gone
+asked = []
+
+def again(name):
+    asked.append(name)
+    return None if asked.count(name) > 1 else real(name)
+
+codex_db._confirmed_gone = again
+try:
+    codex_db._sweep_dead_windows(base, own)
+finally:
+    codex_db._confirmed_gone = real
+
+print(json.dumps({
+    "dead": os.path.isdir(dead),
+    "own": os.path.isdir(own),
+    "asked": asked.count(os.path.basename(dead)),
+}))
+`, { HOME: dir, BROKER_REAL_HOME: dir });
+  const got = JSON.parse(out);
+  assert.equal(got.asked, 2, "the group is checked when listed and again when taken");
+  assert.equal(got.dead, true, "a group that came back keeps its databases");
+  assert.equal(got.own, true, "this window's own set is never a candidate");
 });

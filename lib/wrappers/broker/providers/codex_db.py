@@ -231,6 +231,10 @@ SWEEP_AFTER_S = 600
 # after that it is rebuilt, which costs a start and no data — the index is
 # derived from the rollouts, and those are shared.
 SWEEP_OLD_S = 5 * 24 * 3600
+# It no longer decides a removal. Once a set goes only when its group is
+# CONFIRMED gone, the ten minutes above already take it, and five days of quiet
+# cannot be the reason to take one from a window that is still running. The
+# horizon is kept because the session archive uses it and the tests read it.
 
 # Free space under which a window's set is taken even though it is neither
 # dead nor idle. Age alone does not bound this pool, because a clone is free
@@ -273,13 +277,70 @@ def _room_floor():
         return ROOM_FLOOR_GB
 
 
+def _confirmed_gone(name):
+    """The process group of a set, but only when this code can CONFIRM it left.
+
+    None for everything else, and the cases are not the same thing:
+
+    - a name that is not a group at all, such as the canonical digest,
+    - a group number this code cannot parse, such as "pgid-abc",
+    - a group that still exists,
+    - a group whose existence cannot be tested, because it is not ours to
+      signal.
+
+    Unknown is not gone. A sweep that treats the two alike takes a set that
+    somebody is writing, and the set is the only copy of that window's history.
+    """
+    if not name.startswith("pgid-"):
+        return None
+    digits = name[len("pgid-"):]
+    # A canonical positive decimal, and nothing else. "pgid-007", "pgid-+5",
+    # "pgid-5 " and "pgid-\u0665" all read as five to int() and are names this
+    # code did not write. str(int(x)) == x rejects a sign and a leading zero in
+    # one test, and the ASCII check keeps int() away from a digit it would
+    # either read as a number nobody meant or refuse outright.
+    if not digits.isascii() or not digits.isdigit():
+        return None
+    group = int(digits)
+    if str(group) != digits or group <= 0:
+        return None  # 0 is OUR OWN group, and a negative one is not a set
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return group
+    except (OverflowError, OSError):
+        # OverflowError is not an OSError: a number past pid_t never reaches
+        # the kernel, so nothing was asked and nothing is confirmed. Letting it
+        # out of here would take the whole start down with it.
+        return None
+    return None
+
+
+def _may_take(base, name, own):
+    """Whether a set may be removed, asked at the moment of the removal.
+
+    One question for both sweeps, and the only one either of them is allowed to
+    remove on. Age is not in it: age says how long a set has been quiet, never
+    whose it is.
+    """
+    path = os.path.join(base, name)
+    # A link is never followed: isdir says yes for a link to a directory, and
+    # rmtree then refuses the link while ignore_errors hides the refusal.
+    if path == own or os.path.islink(path) or not os.path.isdir(path):
+        return False
+    return _confirmed_gone(name) is not None
+
+
 def _sweep_for_room(base, own):
     """Take other windows' databases while this volume is below the floor.
 
-    Oldest first, and never this window's own set nor a process group that
-    still exists. It says every removal out loud: a slower start is a thing
-    the person should be able to explain, and silence here would read as the
-    index having been lost.
+    Oldest first, and only a "pgid-" set whose process group is confirmed
+    gone. Never this window's own set, never the canonical one, and never a
+    name this code cannot check.
+
+    It says every removal out loud: a slower start is a thing the person should
+    be able to explain, and silence here would read as the index having been
+    lost.
     """
     import shutil
     import time
@@ -307,16 +368,21 @@ def _sweep_for_room(base, own):
         return
     for name in names:
         path = os.path.join(base, name)
-        if path == own or not os.path.isdir(path):
+        # Only a window this code can CONFIRM is gone. Everything else stays.
+        #
+        # This used to check the process group for a "pgid-" name and let every
+        # OTHER name fall through to the candidate list with no check at all.
+        # The canonical set is such a name, and it is the file every window
+        # clones FROM: taking it frees nothing in the clones and costs the next
+        # start a rebuild from every rollout on disk. Measured on finik, 20
+        # December: twelve sets, the canonical one the largest of them, and the
+        # floor about to be crossed by short runs that nothing was collecting.
+        #
+        # An unparseable name was let through too, because ValueError shared a
+        # branch with ProcessLookupError. "pgid-abc" is not a dead group, it is
+        # a name this code does not understand, and the two must not end alike.
+        if not _may_take(base, name, own):
             continue
-        if name.startswith("pgid-"):
-            try:
-                os.killpg(int(name[len("pgid-"):]), 0)
-                continue  # someone is still in it
-            except (ValueError, ProcessLookupError):
-                pass
-            except OSError:
-                continue  # exists, but not ours to signal
         when = newest(path)
         if when is not None:
             candidates.append((when, path))
@@ -326,6 +392,12 @@ def _sweep_for_room(base, own):
          "databases of other windows, oldest first, to get back to %g GB"
          % (free, base, floor))
     for _when, path in candidates:
+        # Asked again, here, with nothing between this and the removal. The
+        # list was built before the sort and before every earlier removal, and
+        # a group number freed back then can belong to a process that started
+        # since. A set is taken on a check that is current, or it is not taken.
+        if not _may_take(base, os.path.basename(path), own):
+            continue
         shutil.rmtree(path, ignore_errors=True)
         warn("  took %s - that window rebuilds its index when it next starts"
              % os.path.basename(path))
@@ -382,32 +454,28 @@ def _sweep_dead_windows(base, own):
         # megabytes. That is growth nobody bounds. But an unbounded directory is
         # a disk to watch, and a deleted history is a thing that cannot be got
         # back, so the two are not the same kind of problem.
-        if path != own and name.startswith("pgid-"):
-            idle = untouched(path)
-            if idle is not None and idle > SWEEP_OLD_S:
-                shutil.rmtree(path, ignore_errors=True)
-                continue
-        if not name.startswith("pgid-"):
+        # Measured on finik, 22 December: this loop ran rmtree on the age
+        # branch BEFORE the process group was ever checked. A window that is
+        # running but has written nothing for five days lost its databases
+        # underneath itself, and age was the only thing the code had asked
+        # about. Age never says whose a set is.
+        #
+        # So the question comes first now, for every way out of this loop.
+        if not _may_take(base, name, own):
             continue
-        if path == own:
-            continue
-        try:
-            group = int(name[len("pgid-"):])
-        except ValueError:
-            continue
-        try:
-            os.killpg(group, 0)
-            continue  # someone is still in it
-        except ProcessLookupError:
-            pass
-        except OSError:
-            continue  # exists, but not ours to signal
-        try:
-            newest = max([os.path.getmtime(path)] + [
-                os.path.getmtime(os.path.join(path, f)) for f in os.listdir(path)])
-        except OSError:
-            continue
-        if now - newest < SWEEP_AFTER_S:
+        idle = untouched(path)
+        if idle is None:
+            continue  # unreadable, so not judged
+        if idle < SWEEP_AFTER_S:
+            continue  # gone, but perhaps mid-write: ten minutes of quiet first
+        # Asked again, here, with nothing between this and the removal, which
+        # is what the floor sweep does. The check above is separated from this
+        # point by untouched(), and that reads the directory and stats every
+        # file in it. A set holds hundreds of megabytes, so the walk takes real
+        # time, and a group number freed before it can belong to a process that
+        # started during it. A set is taken on a check that is current, or it
+        # is not taken.
+        if not _may_take(base, name, own):
             continue
         shutil.rmtree(path, ignore_errors=True)
 
